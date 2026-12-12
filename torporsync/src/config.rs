@@ -40,6 +40,8 @@ pub struct State {
     pub phone_sent: std::collections::HashMap<String, u64>, // alerts.rs: per SavedVariables path the highest phone alert id handled
     #[serde(default)]
     pub farm_sent: std::collections::HashMap<String, u64>, // farms.rs: per SavedVariables path the hash of the loot snapshot that went up, "forgot|<src>" = forgotten after a withdrawal
+    #[serde(default)]
+    pub items_sent: std::collections::HashMap<String, u64>, // itemscan.rs: per SavedVariables path the `at` of the item scan that went up
 }
 
 /// Read schedule of one question (from its strip): the addon reads slot `ib` at game time `ts` + reads[0] s, and so on.

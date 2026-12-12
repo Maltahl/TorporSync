@@ -208,6 +208,10 @@ impl Api {
     pub fn farms(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/farms").json(body))?.json()?)
     }
+    /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
+    pub fn items(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)
+    }
     /// Farm sharing turned off in one SavedVariables file: the server forgets that file's loot (src: farms::src_of, hex).
     pub fn farms_forget(&self, src: &str) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/farms?src={src}")))?.json()?)

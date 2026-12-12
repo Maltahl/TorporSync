@@ -987,3 +987,26 @@ fn trail_forget_404_waits_for_a_restart_and_429_is_logged_once() {
     let log = fs::read_to_string(d.data.join("torporsync.log")).unwrap();
     assert_eq!(log.lines().filter(|l| l.contains("HTTP 429")).count(), 1, "429 logged once a session: {log}");
 }
+
+#[test]
+fn item_scan_parts_ride_out_the_per_ip_write_limit() {
+    // the server takes 30 writes a minute per IP: a 429 partway must wait and go on, or a scan over 30 parts never finishes (review 4.20.1 r2)
+    let n = Arc::new(Mutex::new(0));
+    let m = mock(move |r| {
+        if r.1 != "/api/sync/items" { return (404, json("")) }
+        let mut n = n.lock().unwrap();
+        *n += 1;
+        if *n == 3 { (429, json(r#"{"error":"rate_limited"}"#)) } else { (200, json(r#"{"done":false}"#)) }
+    });
+    let rec = "x".repeat(5000);
+    let items: Vec<String> = (1..=400).map(|i| format!("[{i}] = \"{rec}\"")).collect();
+    let (t, d, _f) = trail_setup(&format!(r#"TorporSimDB = {{ ["itemScan"] = {{ ["at"] = 1765000000, ["items"] = {{ {} }} }} }}"#, items.join(", ")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::itemscan::post_items_paced(&api, &d, t.path(), Duration::ZERO, &FAST);
+    let log = m.log.lock().unwrap();
+    let parts: Vec<u64> = log.iter().map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()["part"].as_u64().unwrap()).collect();
+    let total = serde_json::from_str::<serde_json::Value>(&log[0].3).unwrap()["parts"].as_u64().unwrap();
+    assert!(total >= 3, "{total} parts");
+    assert_eq!(parts, [vec![0, 1, 2], (2..total).collect::<Vec<_>>()].concat(), "part 2 again after the 429, then the rest");
+    assert_eq!(d.load_state().items_sent.len(), 1, "the scan is done");
+}

@@ -154,6 +154,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
+        crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };
     for p in up::saved_variable_files(wow) {
         go(&p);

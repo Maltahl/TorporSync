@@ -22,6 +22,9 @@ pub fn parse_reads(s: &str) -> Option<Vec<u64>> {
 /// An answer must be on disk this long before the read that is to find it.
 const SAFETY: f64 = 1.5;
 const INTERFACE: &str = "16001";
+/// TorporSim.toc's IconTexture: the addon list shows it instead of a red ? (`## Group: TorporSim` and `## Dependencies: TorporSim` nest the inboxes under TorporSim;
+/// only TorporSim's John.lua ever loads an inbox, so the dependency is always met when one loads).
+const ICON: &str = r"Interface\AddOns\TorporSim\Media\torporsim_icon";
 
 pub fn slot_name(n: u8) -> String {
     format!("TorporSim_Inbox{n:02}")
@@ -51,7 +54,7 @@ pub fn lua_str(s: &str) -> String {
 
 fn toc(n: u8) -> String {
     let fast: Vec<String> = FAST.iter().map(u64::to_string).collect();
-    format!("## Interface: {INTERFACE}\n## Title: TorporSim Inbox {n:02}\n## Notes: Written by TorporSync; carries one John answer into the game.\n## LoadOnDemand: 1\n## X-License: GPL-3.0-or-later\n## X-TorporSync-Reads: {}\n\nInbox.lua\n", fast.join(","))
+    format!("## Interface: {INTERFACE}\n## Title: TorporSim Inbox {n:02}\n## Group: TorporSim\n## IconTexture: {ICON}\n## Notes: Written by TorporSync; carries one John answer into the game.\n## Dependencies: TorporSim\n## LoadOnDemand: 1\n## X-License: GPL-3.0-or-later\n## X-TorporSync-Reads: {}\n\nInbox.lua\n", fast.join(","))
 }
 
 /// toc + empty Inbox.lua for every slot. A toc is rewritten (atomically) when it differs; existing Inbox.lua files are left alone.
@@ -294,6 +297,26 @@ mod tests {
         assert!(!f.with_extension("toc.tmp").exists());
         install(t.path()).unwrap();
         assert_eq!(fs::read_to_string(&f).unwrap(), toc1);
+    }
+    #[test]
+    fn install_groups_existing_inboxes_under_torporsim_with_its_icon() {
+        // a 4.20.1 user's inboxes: top-level lines with a red ? in the addon list; the next run's install fixes every toc, keeps answers
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("TorporSim_Inbox07");
+        fs::create_dir_all(&d).unwrap();
+        let old = "## Interface: 16001\n## Title: TorporSim Inbox 07\n## Notes: Written by TorporSync; carries one John answer into the game.\n## LoadOnDemand: 1\n## X-License: GPL-3.0-or-later\n## X-TorporSync-Reads: 2,4,7,11,16,23,33,50,75\n\nInbox.lua\n";
+        fs::write(d.join("TorporSim_Inbox07.toc"), old).unwrap();
+        fs::write(d.join("Inbox.lua"), "TorporSimInbox07 = { id = \"q\" }\n").unwrap();
+        install(t.path()).unwrap();
+        let main = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../addon/TorporSim/TorporSim.toc")).unwrap();
+        let icon = main.lines().find_map(|l| l.strip_prefix("## IconTexture: ")).unwrap();
+        for n in 1..=SLOTS {
+            let toc = fs::read_to_string(t.path().join(slot_name(n)).join(format!("{}.toc", slot_name(n)))).unwrap();
+            assert!(toc.contains("\n## Group: TorporSim\n"), "{toc}");
+            assert!(toc.contains("\n## Dependencies: TorporSim\n"), "the nesting Forever's list is known to honour (like TorporSim_Data): {toc}");
+            assert!(toc.contains(&format!("\n## IconTexture: {icon}\n")), "{toc}");
+        }
+        assert_eq!(fs::read_to_string(d.join("Inbox.lua")).unwrap(), "TorporSimInbox07 = { id = \"q\" }\n", "a pending answer is left alone");
     }
     #[test]
     fn deliver_uses_the_strips_schedule_and_resets_on_new_session() {

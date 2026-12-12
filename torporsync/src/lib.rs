@@ -8,6 +8,7 @@ pub mod farms;
 pub mod fsx;
 pub mod imports;
 pub mod inbox;
+pub mod itemscan;
 pub mod journey;
 pub mod lua;
 pub mod mylists;
