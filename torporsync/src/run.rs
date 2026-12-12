@@ -77,11 +77,28 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
     }
     {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || loop {
-            if let Err(e) = down::sync_guild(&api, &dirs, &addons(&wow), &api::backoff()[..3]) {
-                dirs.log(&format!("guild sync: {e}"));
+        hs.push(thread::spawn(move || {
+            let period = Duration::from_secs(15 * 60);
+            let mut next = Instant::now();
+            loop {
+                if let Err(e) = down::sync_guild(&api, &dirs, &addons(&wow), &api::backoff()[..3]) {
+                    dirs.log(&format!("guild sync: {e}"));
+                }
+                next += period; // fixed cadence: a slow sync never drifts the deadline
+                let now = Instant::now();
+                if next > now { thread::sleep(next - now); } else { next = now; }
             }
-            thread::sleep(Duration::from_secs(15 * 60));
+        }));
+    }
+    {
+        // Guild LFG board cards (lfg.rs): at start, then every 10 minutes
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::lfg::sync(&api, &dirs, &addons(&wow)) {
+                Ok(n) => dirs.log(&format!("guild lfg: {n} bytes")),
+                Err(e) => dirs.log(&format!("guild lfg: {e}")),
+            }
+            thread::sleep(Duration::from_secs(10 * 60));
         }));
     }
     {
@@ -120,6 +137,33 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// `torporsync sync --now`: one up + down pass (what the daemon's ticks do), then exit.
+pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
+    let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
+    let api = Api::new(&dirs.api(), Some(token));
+    let mut upped = 0;
+    for p in up::saved_variable_files(wow) {
+        match up::upload_file(&api, dirs, &p, &api::backoff()[..4]) {
+            Ok((n, acked)) => { upped += n; let _ = write_sync(&api, dirs, wow, &acked, false); }
+            Err(e) => dirs.log(&format!("up-sync {}: {e}", p.display())),
+        }
+    }
+    dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
+    if crate::lfg::post_lfg(&api, dirs, wow) {
+        let _ = crate::lfg::sync(&api, dirs, &addons(wow));
+    }
+    match crate::lfg::sync(&api, dirs, &addons(wow)) {
+        Ok(n) => dirs.log(&format!("guild lfg: {n} bytes")),
+        Err(e) => dirs.log(&format!("guild lfg: {e}")),
+    }
+    match down::sync_guild(&api, dirs, &addons(wow), &api::backoff()[..3]) {
+        Ok(_) => dirs.log("sync --now: guild board down"),
+        Err(e) => dirs.log(&format!("guild sync: {e}")),
+    }
+    println!("synced now: {upped} export(s) up; guild board + LFG down. The log is {}", dirs.data.join("torporsync.log").display());
+    Ok(())
+}
+
 fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let last_activity = std::cell::Cell::new(None);
     let trail = std::cell::RefCell::new(crate::trail::TrailState::load(dirs));
@@ -153,6 +197,9 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
+        if crate::lfg::post_lfg(api, dirs, wow) {
+            let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
+        }
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };

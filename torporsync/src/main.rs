@@ -34,6 +34,12 @@ enum Cmd {
         #[arg(long)]
         forget: Vec<String>,
     },
+    /// One immediate up/down sync (the same pass the running daemon does on its ticks)
+    Sync {
+        /// Sync now instead of waiting for the next scheduled tick (the default)
+        #[arg(long)]
+        now: bool,
+    },
     /// List the backups, or put backup N back (asks first; WoW must be closed)
     Restore {
         /// The number from the list (1 = newest)
@@ -126,6 +132,10 @@ fn main() -> Result<()> {
     match cmd {
         Cmd::Link => run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, Duration::from_secs(2)),
         Cmd::Run => run::run(dirs.clone(), wow(&dirs, &cli.wow)?),
+        Cmd::Sync { now } => {
+            if !now { println!("No --now given: syncing now anyway."); }
+            run::sync_once(&dirs, &wow(&dirs, &cli.wow)?)
+        }
         Cmd::Install => {
             let w = wow(&dirs, &cli.wow)?;
             inbox::install(&run::addons(&w))?;
@@ -200,5 +210,19 @@ fn main() -> Result<()> {
             println!("Restored {k} files. Start the game to use them.");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sync_now_parses() {
+        let c = Cli::parse_from(["torporsync", "sync", "--now"]);
+        assert!(matches!(c.cmd, Some(Cmd::Sync { now: true })));
+        let c = Cli::parse_from(["torporsync", "sync"]);
+        assert!(matches!(c.cmd, Some(Cmd::Sync { now: false })));
     }
 }

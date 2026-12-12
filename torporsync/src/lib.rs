@@ -10,6 +10,7 @@ pub mod imports;
 pub mod inbox;
 pub mod itemscan;
 pub mod journey;
+pub mod lfg;
 pub mod lua;
 pub mod mylists;
 pub mod orders;

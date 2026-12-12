@@ -234,6 +234,20 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/guild/wants"))?.take(4 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
+    /// Guild LFG board (lfg.rs down-sync) -> `{"at", "ttl", "staleAfter", "posts": [...]}`.
+    pub fn guild_lfg(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/guild/lfg"))?.take(2 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// Live in-game LFG posts (lfg.rs) -> `{"stored": N}`.
+    pub fn lfg_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/lfg").json(body))?.json()?)
+    }
+    /// Consent "lfg" withdrawn: the server forgets this account's live LFG posts.
+    pub fn lfg_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/lfg"))?.json()?)
+    }
     /// The last scan's ladders of one AH (prices.rs) -> `{"stored":N}` | `{"stored":0,"stale":true}`.
     pub fn ladder(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/ah-ladder").json(body))?.json()?)
