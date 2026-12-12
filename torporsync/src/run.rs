@@ -1,0 +1,356 @@
+//! `torporsync run`: up-sync, down-sync, screenshot question bridge and answer inbox (+ voice), one thread each.
+use crate::{api::{self, Api}, config::Dirs, down, inbox, strip, up, voice};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use anyhow::Result;
+use notify::{RecursiveMode, Watcher};
+use std::{path::{Path, PathBuf}, sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
+
+/// What the no-argument (double-click) start does, in order.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Step {
+    AskWow,
+    Install,
+    Link,
+    Run,
+}
+
+/// AskWow only when the game was not found; Link only when this computer is not linked yet. Without the game folder nothing else can happen.
+pub fn plan(wow_found: bool, linked: bool) -> Vec<Step> {
+    if !wow_found {
+        return vec![Step::AskWow];
+    }
+    let mut v = vec![Step::Install];
+    if !linked {
+        v.push(Step::Link);
+    }
+    v.push(Step::Run);
+    v
+}
+
+pub fn addons(wow: &Path) -> PathBuf {
+    wow.join("Interface").join("AddOns")
+}
+
+/// Write Sync.lua; the signed updates (and the member's own lists) are fetched at most every 10 minutes (and on the first call), or now when `fresh` (an order went up:
+/// the next /reload should list it). A failed fetch is logged and keeps the updates already in the file.
+fn write_sync(api: &Api, dirs: &Dirs, wow: &Path, acked: &[String], fresh: bool) -> Result<()> {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let due = {
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let due = fresh || l.is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
+        if due {
+            *l = Some(std::time::Instant::now());
+        }
+        due
+    };
+    let ups = if due { api.updates().map_err(|e| dirs.log(&format!("site updates: {e}"))).ok() } else { None };
+    // the member's own Shopping / Plan-to-sell lists (mylists.rs), on the same schedule; a failed fetch keeps the file's
+    let lists = if due { crate::mylists::fetch(api).map_err(|e| dirs.log(&format!("my lists: {e}"))).ok() } else { None };
+    inbox::write_sync_lists(&addons(wow), acked, ups.as_deref(), lists.as_deref())
+}
+
+/// F336: a config backup each time TorporSync starts while the game is closed (unchanged files make no new copy).
+fn auto_backup(dirs: &Dirs, wow: &Path) {
+    if !matches!(crate::backup::game_running(), Ok(false)) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match crate::backup::snapshot(wow, &dirs.backups(), &crate::backup::picked(&dirs.load().backup_addons), now, false) {
+        Ok(Some(id)) => dirs.log(&format!("config backup {id} taken")),
+        Ok(None) => {}
+        Err(e) => dirs.log(&format!("config backup: {e}")),
+    }
+}
+
+pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
+    auto_backup(&dirs, &wow);
+    let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
+    let api = Arc::new(Api::new(&dirs.api(), Some(token)));
+    let dirs = Arc::new(dirs);
+    inbox::install(&addons(&wow))?;
+    write_sync(&api, &dirs, &wow, &[], false)?;
+    dirs.log(&format!("running against {}", wow.display()));
+    let mut hs = vec![];
+    {
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || up_loop(&api, &dirs, &wow)));
+    }
+    {
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            if let Err(e) = down::sync_guild(&api, &dirs, &addons(&wow), &api::backoff()[..3]) {
+                dirs.log(&format!("guild sync: {e}"));
+            }
+            thread::sleep(Duration::from_secs(15 * 60));
+        }));
+    }
+    {
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || shot_loop(&api, &dirs, &wow)));
+    }
+    {
+        // the guild master price history: at start, then every 6 hours (the addon reads it at the next /reload)
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::prices::sync_master(&api, &dirs, &addons(&wow)) {
+                Ok(n) => dirs.log(&format!("price master: {n} bytes")),
+                Err(e) => dirs.log(&format!("price master: {e}")),
+            }
+            thread::sleep(Duration::from_secs(6 * 3600));
+        }));
+    }
+    {
+        // the guild's wants (consent "wants"): at start, then every hour (the addon's loot roll advice reads them at the next /reload)
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::wants::sync(&api, &dirs, &addons(&wow)) {
+                Ok(n) => dirs.log(&format!("guild wants: {n} bytes")),
+                Err(e) => dirs.log(&format!("guild wants: {e}")),
+            }
+            thread::sleep(Duration::from_secs(3600));
+        }));
+    }
+    {
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || answer_loop(&api, &dirs, &wow, 25)));
+    }
+    for h in hs {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
+    let last_activity = std::cell::Cell::new(None);
+    let trail = std::cell::RefCell::new(crate::trail::TrailState::load(dirs));
+    let journey = std::cell::RefCell::new(crate::journey::JourneyState::load(dirs));
+    let runs = std::cell::RefCell::new(crate::runs::RunsState::load(dirs));
+    let pos = std::cell::RefCell::new(crate::positions::PosState::default());
+    let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
+    let go = |p: &Path| {
+        let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
+        let fresh = orders.iter().any(|a| a.starts_with("o."));
+        match up::upload_file(api, dirs, p, &api::backoff()[..4]) {
+            Ok((n, acked)) => {
+                if n > 0 {
+                    dirs.log(&format!("uploaded {n} character export(s)"));
+                }
+                let _ = write_sync(api, dirs, wow, &[orders, acked].concat(), fresh);
+            }
+            Err(e) => {
+                dirs.log(&format!("up-sync {}: {e}", p.display()));
+                if !orders.is_empty() {
+                    let _ = write_sync(api, dirs, wow, &orders, fresh);
+                }
+            }
+        }
+        let mut l = last_activity.get();
+        up::post_activity(api, dirs, wow, &mut l);
+        last_activity.set(l);
+        crate::trail::post_trail(api, dirs, wow, &mut trail.borrow_mut());
+        crate::journey::post_journey(api, dirs, wow, &mut journey.borrow_mut());
+        crate::runs::post_runs(api, dirs, wow, &mut runs.borrow_mut());
+        crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
+        crate::prices::post_prices(api, dirs, wow);
+        crate::farms::post_farms(api, dirs, wow);
+        crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
+    };
+    for p in up::saved_variable_files(wow) {
+        go(&p);
+    }
+    let (tx, rx) = mpsc::channel();
+    let w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        if let Ok(e) = e && wakes(&e.kind) {
+            for p in e.paths {
+                if up::is_ours(&p) {
+                    let _ = tx.send(p);
+                }
+            }
+        }
+    });
+    let mut w = match w {
+        Ok(w) => w,
+        Err(e) => return dirs.log(&format!("cannot watch files: {e}")),
+    };
+    if let Err(e) = w.watch(&wow.join("WTF/Account"), RecursiveMode::Recursive) {
+        return dirs.log(&format!("cannot watch WTF/Account: {e}"));
+    }
+    let mut deb = up::Debounce::new(Duration::from_secs(3));
+    loop {
+        if let Ok(p) = rx.recv_timeout(Duration::from_millis(500)) {
+            deb.note(p, Instant::now());
+        }
+        for p in deb.due(Instant::now()) {
+            go(&p);
+        }
+    }
+}
+
+/// A question strip in a new screenshot: session bookkeeping, then the question goes to the site. The file is deleted by `strip::scan`.
+fn ask(api: &Api, dirs: &Dirs, wow: &Path, payload: &[u8]) {
+    let Some((sid, qid, json)) = strip::parse_question(payload) else { return dirs.log("strip: payload is not a question") };
+    let sched = strip::parse_schedule(&json);
+    if sched.is_none() {
+        dirs.log(&format!("question {qid}: no ib/ts in the strip, its answer cannot be placed"));
+    }
+    let _ = dirs.update_state(|st| {
+        let _ = inbox::observe_session(&addons(wow), st, &sid);
+        if let Some((ib, ts, reads)) = sched {
+            inbox::note_ask(st, &qid, ib, ts, reads);
+        }
+    });
+    match api::retry(&api::backoff()[..3], || api.ask_relay(&sid, &qid, &URL_SAFE_NO_PAD.encode(json.as_bytes()))) {
+        Ok(()) => dirs.log(&format!("question {qid} sent to John")),
+        Err(e) => dirs.log(&format!("ask relay: {e}")),
+    }
+}
+
+/// Only a file being created, written, renamed or removed wakes a loop. Access events (open/read/close without writing) must not:
+/// the loop's own scan opens the folder and its files, so waking on them made shot_loop spin at 100 % CPU (owner's PC, 2026-12-07).
+fn wakes(k: &notify::EventKind) -> bool {
+    match k {
+        notify::EventKind::Access(a) => matches!(a, notify::event::AccessKind::Close(notify::event::AccessMode::Write)),
+        _ => true,
+    }
+}
+
+/// Watch <wow>/Screenshots (notify wakes the loop; a 1 s rescan covers a folder that appears later or missed events).
+/// Screenshots that were there at start are never looked at.
+fn shot_loop(api: &Api, dirs: &Dirs, wow: &Path) {
+    let dir = wow.join("Screenshots");
+    let mut seen = strip::list(&dir);
+    let (tx, rx) = mpsc::channel();
+    let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        if e.is_ok_and(|e| wakes(&e.kind)) {
+            let _ = tx.send(());
+        }
+    })
+    .map_err(|e| dirs.log(&format!("cannot watch screenshots: {e}")))
+    .ok();
+    let mut watching = false;
+    loop {
+        if !watching && dir.is_dir() && let Some(w) = w.as_mut() {
+            watching = w.watch(&dir, RecursiveMode::NonRecursive).is_ok();
+        }
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+        strip::scan(&dir, &mut seen, |p| ask(api, dirs, wow, &p));
+    }
+}
+
+/// Optional voice: the answer spoken into the next never-played slot (None: not set up, no slot left, or it failed: text only).
+fn speak(dirs: &Dirs, wow: &Path, text: &str) -> Option<u8> {
+    let cfg = dirs.load();
+    if cfg.piper_model.is_none() || !voice::configured(&cfg) {
+        return None;
+    }
+    let n = dirs.update_state(voice::reserve).ok()??;
+    match voice::write_slot(&addons(wow), n, text, &|t, out| voice::piper_ogg(&cfg, &dirs.data, t, out)) {
+        Ok(()) => Some(n),
+        Err(e) => {
+            dirs.log(&format!("voice: {e}"));
+            let _ = dirs.update_state(|st| voice::release(st, n));
+            None
+        }
+    }
+}
+
+/// `wait`: long-poll seconds; the loop never ends
+pub fn answer_loop(api: &Api, dirs: &Dirs, wow: &Path, wait: u64) {
+    let mut cursor = String::new();
+    let mut fails = 0u32;
+    loop {
+        match api.answers(&cursor, wait) {
+            Ok(r) => {
+                fails = 0;
+                for a in r.answers {
+                    let v = speak(dirs, wow, &a.text);
+                    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                    match dirs.update_state(|st| inbox::deliver_with(&addons(wow), st, &a, v, at)) {
+                        Ok(Ok(Some(n))) => dirs.log(&format!("answer {} -> inbox {n:02}{}", a.id, v.map(|v| format!(", voice slot {v:02}")).unwrap_or_default())),
+                        Ok(Ok(None)) => {
+                            dirs.log(&format!("answer {} dropped: unknown question or every inbox read has passed", a.id));
+                            if let Some(v) = v {
+                                let _ = dirs.update_state(|st| voice::release(st, v));
+                            }
+                        }
+                        Ok(Err(e)) | Err(e) => dirs.log(&format!("inbox write: {e}")),
+                    }
+                }
+                if !r.cursor.is_empty() {
+                    cursor = r.cursor;
+                }
+            }
+            Err(e) => {
+                fails += 1;
+                dirs.log(&format!("answers: {e}"));
+                thread::sleep(Duration::from_secs(2u64.pow(fails.min(5))));
+            }
+        }
+    }
+}
+
+/// Device-code link: show the code, open the site, poll until a token arrives. `open` shows the URL (the browser in the CLI).
+pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> Result<()> {
+    let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "this computer".into());
+    let s = api.link_start(&host)?;
+    let url = format!("{}/#/me?link={}", api.base, s.code);
+    println!("Link code: {}\nOpen {url} and confirm (logged in).", s.code);
+    open(&url);
+    let end = Instant::now() + Duration::from_secs(s.expires_in);
+    while Instant::now() < end {
+        if let Some(t) = api::retry(&api::backoff()[..2], || api.link_poll(&s.poll))? {
+            dirs.token_set(&t)?;
+            dirs.log("linked");
+            println!("Linked.");
+            return Ok(());
+        }
+        thread::sleep(interval);
+    }
+    anyhow::bail!("the code expired; run `torporsync link` again")
+}
+
+pub fn open_browser(url: &str) {
+    let r = if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if r.is_err() {
+        println!("(could not open a browser; open the link yourself)");
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_argument_flow_decisions() {
+        assert_eq!(plan(true, true), vec![Step::Install, Step::Run]);
+        assert_eq!(plan(true, false), vec![Step::Install, Step::Link, Step::Run], "link before run");
+        assert_eq!(plan(false, true), vec![Step::AskWow]);
+        assert_eq!(plan(false, false), vec![Step::AskWow], "nothing else without the game folder");
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::wakes;
+    use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RemoveKind};
+
+    #[test]
+    fn own_reads_do_not_wake_a_loop_but_new_or_changed_files_do() {
+        assert!(!wakes(&EventKind::Access(AccessKind::Open(AccessMode::Any))));
+        assert!(!wakes(&EventKind::Access(AccessKind::Close(AccessMode::Read))));
+        assert!(!wakes(&EventKind::Access(AccessKind::Read)));
+        assert!(wakes(&EventKind::Access(AccessKind::Close(AccessMode::Write))), "a finished write is real");
+        assert!(wakes(&EventKind::Create(CreateKind::File)));
+        assert!(wakes(&EventKind::Modify(ModifyKind::Any)));
+        assert!(wakes(&EventKind::Remove(RemoveKind::File)));
+    }
+}

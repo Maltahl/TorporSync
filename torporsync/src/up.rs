@@ -1,0 +1,250 @@
+//! Up-sync: TorporSim.lua SavedVariables -> TSIM-CHAR1 strings -> POST /api/import; relay blobs -> POST /api/sync/relay.
+use crate::{api::{self, Api}, config::Dirs, lua};
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, path::{Path, PathBuf}, time::{Duration, Instant}};
+
+pub const RELAY_BATCH: usize = 8;
+pub const FILE: &str = "TorporSim.lua"; // the only file name TorporSync ever reads from SavedVariables
+
+pub fn crc32(d: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for b in d {
+        c ^= *b as u32;
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (!(c & 1)).wrapping_add(1));
+        }
+    }
+    !c
+}
+
+/// The string shape the addon writes (Import.lua PackString): PREFIX ":" base64(json) "." crc32hex(json)
+pub fn pack(prefix: &str, json: &str) -> String {
+    format!("{prefix}:{}.{:08x}", STANDARD.encode(json), crc32(json.as_bytes()))
+}
+
+pub fn hash(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// SavedVariables files of TorporSim only: WTF/Account/*/SavedVariables/TorporSim.lua and WTF/Account/*/*/*/SavedVariables/TorporSim.lua
+pub fn saved_variable_files(wow: &Path) -> Vec<PathBuf> {
+    let ls = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default() };
+    let mut out = vec![];
+    for acc in ls(&wow.join("WTF/Account")) {
+        out.push(acc.join("SavedVariables").join(FILE));
+        for realm in ls(&acc) {
+            for ch in ls(&realm) {
+                out.push(ch.join("SavedVariables").join(FILE));
+            }
+        }
+    }
+    out.retain(|p| p.is_file());
+    out
+}
+
+pub fn is_ours(p: &Path) -> bool {
+    p.file_name().map(|n| n == FILE).unwrap_or(false) && p.parent().and_then(|d| d.file_name()).map(|n| n == "SavedVariables").unwrap_or(false)
+}
+
+#[derive(Default, Debug)]
+pub struct Found {
+    pub chars: Vec<String>,                          // TSIM-CHAR1 JSON texts
+    pub relay: Vec<(String, String, String)>,        // kid, bid, sealed blob held for guildmates
+}
+
+pub fn extract(text: &str) -> Result<Found> {
+    let mut f = Found::default();
+    for (_, v) in lua::parse_file(text)? {
+        let mut js = vec![];
+        v.find_all("charJson", &mut js);
+        f.chars.extend(js.into_iter().filter(|j| j.starts_with('{')).map(String::from));
+        if let Some(lua::Lv::Table(inbox)) = v.get("relay").and_then(|r| r.get("inbox")) {
+            for (k, e) in inbox {
+                if let (lua::Lv::Str(bid), Some(kid), Some(b)) = (k, e.get("kid").and_then(|x| x.str()), e.get("b").and_then(|x| x.str())) {
+                    f.relay.push((kid.into(), bid.clone(), b.into()));
+                }
+            }
+        }
+    }
+    Ok(f)
+}
+
+/// Upload what is new in one SavedVariables file. Returns (characters sent, relay blob ids the site stored: the addon may drop them, see inbox::write_sync).
+pub fn upload_file(api: &Api, dirs: &Dirs, path: &Path, delays: &[Duration]) -> Result<(usize, Vec<String>)> {
+    let found = extract(&std::fs::read_to_string(path)?)?;
+    let known = dirs.load_state().uploaded;
+    let mut new = vec![];
+    for j in &found.chars {
+        let h = hash(j);
+        if known.contains(&h) {
+            continue;
+        }
+        let s = pack("TSIM-CHAR1", j);
+        match api::retry(delays, || api.import(&s)) {
+            Ok(_) => new.push(h),
+            Err(e) => dirs.log(&format!("upload failed for {}: {e}", path.file_name().unwrap().to_string_lossy())),
+        }
+    }
+    let sent = new.len();
+    dirs.update_state(|st| {
+        st.uploaded.extend(new);
+        st.uploaded.drain(..st.uploaded.len().saturating_sub(500));
+    })?;
+    let mut acked = vec![];
+    // RELAY_BATCH blobs a request: the server takes 20 but its body cap (1.5 MB) is below 20 full 64 KB blobs, and one oversized batch would never go through
+    for batch in found.relay.chunks(RELAY_BATCH) {
+        match api::retry(delays, || api.relay(batch)) {
+            Ok(a) => acked.extend(a),
+            Err(e) => dirs.log(&format!("relay upload failed: {e}")),
+        }
+    }
+    Ok((sent, acked))
+}
+
+pub type Activity = (String, String, u64, String); // who, type, ts, text
+
+/// Valid TorporSimDB.activityOut entries of one file: who 1-24 letters, known type, ts within 7 days (<= now+300), text <= 80 chars without control chars.
+pub fn activity_in(text: &str, now: u64) -> Vec<Activity> {
+    let mut out = vec![];
+    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+        let Some(lua::Lv::Table(items)) = v.get("activityOut") else { continue };
+        for (_, e) in items {
+            let (Some(who), Some(ty), Some(ts), Some(tx)) = (e.get("who").and_then(|x| x.str()), e.get("type").and_then(|x| x.str()), e.get("ts").and_then(|x| x.num()), e.get("text").and_then(|x| x.str())) else { continue };
+            let ok = (1..=24).contains(&who.chars().count()) && who.chars().all(char::is_alphabetic) && ["lvl", "clear", "prof", "lfg"].contains(&ty) && ts.fract() == 0.0 && ts >= now.saturating_sub(7 * 86400) as f64 && ts <= (now + 300) as f64 && tx.chars().count() <= 80 && !tx.chars().any(char::is_control);
+            if ok {
+                out.push((who.into(), ty.into(), ts as u64, tx.into()));
+            }
+        }
+    }
+    out
+}
+
+/// Dedupe on who+type+ts, newest 40.
+pub fn activity_merge(mut all: Vec<Activity>) -> Vec<Activity> {
+    all.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (&a.0, &a.1).cmp(&(&b.0, &b.1))));
+    all.dedup_by(|a, b| (&a.0, &a.1, a.2) == (&b.0, &b.1, b.2));
+    all.truncate(40);
+    all
+}
+
+/// Post the activity of all SavedVariables files unless it is what `last` says was posted already. Errors are logged, never returned.
+pub fn post_activity(api: &Api, dirs: &Dirs, wow: &Path, last: &mut Option<u64>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let all = saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()).flat_map(|t| activity_in(&t, now)).collect();
+    let items = activity_merge(all);
+    if items.is_empty() {
+        return;
+    }
+    let h = hash(&format!("{items:?}"));
+    if *last == Some(h) {
+        return;
+    }
+    match api.activity(&items) {
+        Ok(_) => *last = Some(h),
+        Err(e) => dirs.log(&format!("activity upload failed: {e}")),
+    }
+}
+
+/// Collects file-change events; a path is due once it has been quiet for `quiet` (the game writes the file in bursts).
+pub struct Debounce {
+    quiet: Duration,
+    seen: HashMap<PathBuf, Instant>,
+}
+
+impl Debounce {
+    pub fn new(quiet: Duration) -> Debounce {
+        Debounce { quiet, seen: HashMap::new() }
+    }
+    pub fn note(&mut self, p: PathBuf, now: Instant) {
+        self.seen.insert(p, now);
+    }
+    pub fn due(&mut self, now: Instant) -> Vec<PathBuf> {
+        let ready: Vec<PathBuf> = self.seen.iter().filter(|(_, t)| now.duration_since(**t) >= self.quiet).map(|(p, _)| p.clone()).collect();
+        for p in &ready {
+            self.seen.remove(p);
+        }
+        ready
+    }
+    pub fn pending(&self) -> bool {
+        !self.seen.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_and_pack_match_the_addon() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(pack("TSIM-CHAR1", "{}"), "TSIM-CHAR1:e30=.".to_string() + &format!("{:08x}", crc32(b"{}")));
+    }
+
+    #[test]
+    fn debounce_collapses_bursts() {
+        let t0 = Instant::now();
+        let mut d = Debounce::new(Duration::from_secs(3));
+        let p = PathBuf::from("a/SavedVariables/TorporSim.lua");
+        d.note(p.clone(), t0);
+        d.note(p.clone(), t0 + Duration::from_secs(2)); // second write restarts the window
+        assert!(d.due(t0 + Duration::from_secs(4)).is_empty());
+        assert_eq!(d.due(t0 + Duration::from_secs(5)), vec![p.clone()]);
+        assert!(d.due(t0 + Duration::from_secs(60)).is_empty() && !d.pending());
+    }
+
+    #[test]
+    fn only_our_files() {
+        let t = tempfile::tempdir().unwrap();
+        let sv = t.path().join("WTF/Account/ACC/SavedVariables");
+        let csv = t.path().join("WTF/Account/ACC/Realm/Char/SavedVariables");
+        std::fs::create_dir_all(&sv).unwrap();
+        std::fs::create_dir_all(&csv).unwrap();
+        for f in [&sv, &csv] {
+            std::fs::write(f.join("TorporSim.lua"), "x = 1").unwrap();
+            std::fs::write(f.join("Details.lua"), "x = 1").unwrap();
+        }
+        let got = saved_variable_files(t.path());
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|p| is_ours(p)));
+        assert!(!is_ours(&sv.join("Details.lua")) && !is_ours(&t.path().join("TorporSim.lua")));
+    }
+
+    #[test]
+    fn extracts_chars_and_relay() {
+        let t = r#"TorporSimDB = { ["chars"] = { ["A-R"] = { ["charJson"] = "{\"name\":\"A\"}", }, ["B-R"] = { ["charJson"] = "nope" } },
+          ["relay"] = { ["inbox"] = { ["abcd1234"] = { ["t"] = 5, ["from"] = "X", ["kid"] = "kid1", ["b"] = "AAAA", }, }, }, }"#;
+        let f = extract(t).unwrap();
+        assert_eq!(f.chars, vec![r#"{"name":"A"}"#]);
+        assert_eq!(f.relay, vec![("kid1".into(), "abcd1234".into(), "AAAA".into())]);
+    }
+
+    #[test]
+    fn activity_validates_dedupes_and_caps() {
+        let now = 1_000_000u64;
+        let it = |w: &str, ty: &str, ts: u64, tx: &str| format!(r#"{{ ["who"] = "{w}", ["type"] = "{ty}", ["ts"] = {ts}, ["text"] = "{tx}" }}"#);
+        let long = "x".repeat(81);
+        let items = [
+            it("Ann", "lvl", now - 10, "ok"),
+            it("Ann", "lvl", now - 10, "dupe"),
+            it("Åse", "clear", now - 20, "ok"),
+            it("", "lvl", now - 10, "ok"),
+            it(&"a".repeat(25), "lvl", now - 10, "ok"),
+            it("O'Neil", "lvl", now - 10, "ok"),
+            it("Bo", "pvp", now - 10, "ok"),
+            it("Bo", "lvl", now - 8 * 86400, "old"),
+            it("Bo", "lvl", now + 301, "future"),
+            it("Bo", "lvl", now - 10, &long),
+            it("Bo", "lvl", now - 10, "a\\nb"),
+        ];
+        let t = format!("TorporSimDB = {{ [\"activityOut\"] = {{ {} }} }}", items.join(", "));
+        let got = activity_in(&t, now);
+        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), vec!["Ann", "Ann", "Åse"]);
+        assert_eq!(activity_merge(got).len(), 2);
+        let many: Vec<Activity> = (0..50).map(|i| ("A".into(), "lvl".into(), i, String::new())).collect();
+        let m = activity_merge(many);
+        assert!(m.len() == 40 && m[0].2 == 49);
+    }
+}

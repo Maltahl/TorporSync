@@ -1,0 +1,283 @@
+//! Client for the aggro.torpor.dk sync API (docs/plans/2026-12-07-sync-protocol.md, section "TorporSync").
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{io::Read, time::Duration};
+
+pub struct Api {
+    pub base: String,
+    pub token: Option<String>,
+    http: reqwest::blocking::Client,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct LinkStart {
+    pub code: String,
+    pub poll: String,
+    #[serde(rename = "expiresIn", default = "ten_min")]
+    pub expires_in: u64,
+}
+fn ten_min() -> u64 {
+    600
+}
+
+/// One map point of an answer (zone name as the game shows it, x and y 0-100).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+pub struct Pin {
+    #[serde(default)]
+    pub zone: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub label: String,
+    /// route step 1..=30 (None: a plain point)
+    #[serde(default)]
+    pub n: Option<i64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// uiMapID, instead of a zone name
+    #[serde(default)]
+    pub map: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+pub struct Answer {
+    pub id: String,
+    pub ts: u64,
+    pub text: String,
+    #[serde(default)]
+    pub guide: Option<String>,
+    /// the /way line for the copy box
+    #[serde(default)]
+    pub copy: Option<String>,
+    #[serde(default)]
+    pub pins: Vec<Pin>,
+    /// F300: John's tool calls for the addon's registry (Tools.lua checks each against its schema)
+    #[serde(default)]
+    pub tools: Vec<ToolCall>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+pub struct ToolCall {
+    pub name: String,
+    #[serde(default)]
+    pub args: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct Answers {
+    #[serde(default)]
+    pub answers: Vec<Answer>,
+    #[serde(default)]
+    pub cursor: String,
+}
+
+/// Network trouble and 5xx/429 are worth retrying; other 4xx are not.
+#[derive(Debug)]
+pub struct Retryable(pub String);
+impl std::fmt::Display for Retryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for Retryable {}
+
+/// Run `f`, retrying Retryable errors after each delay in `delays` (so delays.len()+1 tries).
+pub fn retry<T>(delays: &[Duration], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut i = 0;
+    loop {
+        match f() {
+            Err(e) if e.downcast_ref::<Retryable>().is_some() && i < delays.len() => {
+                std::thread::sleep(delays[i]);
+                i += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+pub fn backoff() -> Vec<Duration> {
+    [2, 5, 15, 60, 300].iter().map(|s| Duration::from_secs(*s)).collect()
+}
+
+/// Signed updates kept per fetch and written to Sync.lua; the addon reads as many (Updates.lua IngestSync). The server's whole set,
+/// every kind with 8 market chunks, is 20.
+pub const MAX_UPDATES: usize = 24;
+
+/// `<16 hex>.<base64url>.<base64url>`, <= 16000 chars. Payloads are written into Lua source, so this whitelist is the injection guard.
+pub fn update_ok(p: &str) -> bool {
+    let mut it = p.split('.');
+    let b64 = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    p.len() <= 16000 && matches!((it.next(), it.next(), it.next(), it.next()), (Some(a), Some(b), Some(c), None) if a.len() == 16 && a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) && b64(b) && b64(c))
+}
+
+impl Api {
+    pub fn new(base: &str, token: Option<String>) -> Api {
+        let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()).user_agent(concat!("torporsync/", env!("CARGO_PKG_VERSION"))).build().expect("http client");
+        Api { base: base.trim_end_matches('/').into(), token, http }
+    }
+    fn req(&self, m: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
+        let r = self.http.request(m, format!("{}{}", self.base, path));
+        match &self.token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    }
+    fn send(&self, r: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
+        let resp = r.send().map_err(|e| anyhow::Error::new(Retryable(format!("network: {}", e.without_url()))))?;
+        let s = resp.status();
+        if s.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().unwrap_or_default();
+        let msg = format!("HTTP {}: {}", s.as_u16(), body.chars().take(200).collect::<String>());
+        if s.is_server_error() || s.as_u16() == 429 { Err(Retryable(msg).into()) } else { Err(anyhow!(msg)) }
+    }
+
+    pub fn link_start(&self, device: &str) -> Result<LinkStart> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/link/start").json(&json!({ "device": device })))?.json()?)
+    }
+    /// None while the member has not confirmed on the site yet.
+    pub fn link_poll(&self, poll: &str) -> Result<Option<String>> {
+        let r = self.send(self.req(reqwest::Method::POST, "/api/sync/link/poll").json(&json!({ "poll": poll })))?;
+        let accepted = r.status().as_u16() == 202;
+        let v: Value = r.json().unwrap_or(Value::Null);
+        if accepted {
+            return Ok(None);
+        }
+        Ok(v["token"].as_str().map(String::from))
+    }
+    pub fn unlink(&self) -> Result<()> {
+        self.send(self.req(reqwest::Method::DELETE, "/api/sync/link"))?;
+        Ok(())
+    }
+    /// A TSIM-* string to the same import the site's paste box uses.
+    pub fn import(&self, string: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/import").json(&json!({ "string": string })))?.json()?)
+    }
+    /// Sealed relay blobs [(kid, bid, sealed)] -> "<kid>.<bid>" ids to list as acked: stored, duplicate or rejected for good (the addon may drop all of them).
+    /// The server answers per blob: `acked: ["kid.bid"]`, `rejected: [{id: "kid.bid", reason}]`; a 5xx is retried by the caller (api::retry), nothing dropped.
+    pub fn relay(&self, blobs: &[(String, String, String)]) -> Result<Vec<String>> {
+        let b: Vec<Value> = blobs.iter().map(|(k, i, b)| json!({ "kid": k, "bid": i, "sealed": b })).collect();
+        let v: Value = self.send(self.req(reqwest::Method::POST, "/api/sync/relay").json(&json!({ "blobs": b })))?.json()?;
+        let ids = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().or(x["id"].as_str()).map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+        Ok([ids("acked"), ids("rejected")].concat())
+    }
+    /// Guild activity items (who, type, ts, text) -> `{"stored":N}`.
+    pub fn activity(&self, items: &[(String, String, u64, String)]) -> Result<Value> {
+        let a: Vec<Value> = items.iter().map(|(w, t, ts, x)| json!({ "who": w, "type": t, "ts": ts, "text": x })).collect();
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/activity").json(&json!({ "items": a })))?.json()?)
+    }
+    /// Journey events of one character ("Name-Realm") -> `{"stored":N}`; 403 when the character is not on this account.
+    pub fn journey(&self, char: &str, events: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/journey").json(&json!({ "char": char, "events": events })))?.json()?)
+    }
+    /// Run awards and trophies of one character ("First-Surname") -> `{"stored":N,"trophies":N}`; 403 when the character is not on this account.
+    pub fn runs(&self, char: &str, runs: &[&Value], trophies: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/runs").json(&json!({ "char": char, "runs": runs, "trophies": trophies })))?.json()?)
+    }
+    /// Trail chunks of one character ("Name-Realm") -> `{"stored":N}`; 403 when the character is not on this account.
+    pub fn trail(&self, char: &str, chunks: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/trail").json(&json!({ "char": char, "chunks": chunks })))?.json()?)
+    }
+    /// "Upload my trail" turned off: the server deletes the character's trail, share and events -> `{"deleted":N}`.
+    pub fn trail_forget(&self, char: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/trail/forget").json(&json!({ "char": char })))?.json()?)
+    }
+    /// Trail events of one character (owner-only on the server) -> `{"stored":N}`.
+    pub fn trail_events(&self, char: &str, events: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/trail/events").json(&json!({ "char": char, "events": events })))?.json()?)
+    }
+    /// Guild member positions + dungeon map bounds -> `{"stored":N}`.
+    pub fn positions(&self, items: &[Value], bounds: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/positions").json(&json!({ "items": items, "mapBounds": bounds })))?.json()?)
+    }
+    /// The addon's order outbox items (orders.rs) -> `{"acked":[oid],"rejected":[{id,reason}]}`.
+    pub fn orders(&self, items: &[Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/orders").json(&json!({ "items": items })))?.json()?)
+    }
+    /// One book's price deltas (prices.rs) -> `{"stored":{raw,daily}}`.
+    pub fn prices(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/prices").json(body))?.json()?)
+    }
+    /// Consent withdrawn: the server forgets this account's shared prices.
+    pub fn prices_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/prices"))?.json()?)
+    }
+    /// One SavedVariables file's own loot per mob (farms.rs) -> `{"stored":N,"rejected":N}`.
+    pub fn farms(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/farms").json(body))?.json()?)
+    }
+    /// Farm sharing turned off in one SavedVariables file: the server forgets that file's loot (src: farms::src_of, hex).
+    pub fn farms_forget(&self, src: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/farms?src={src}")))?.json()?)
+    }
+    /// The guild master price history (prices.rs master_lua).
+    pub fn prices_master(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/sync/prices/master"))?.take(16 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// The member's own Shopping and Plan-to-sell lists (mylists.rs) -> `{"now", "shop": [..], "sell": [..]}`.
+    pub fn my_lists(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/me/lists"))?.take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// The guild's wants (wants.rs) -> `{"at", "wants": {"<itemId>": [{"n", "g"?}]}}`.
+    pub fn guild_wants(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/guild/wants"))?.take(4 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// The last scan's ladders of one AH (prices.rs) -> `{"stored":N}` | `{"stored":0,"stale":true}`.
+    pub fn ladder(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/ah-ladder").json(body))?.json()?)
+    }
+    /// Consent withdrawn: the server forgets this account's ladders.
+    pub fn ladder_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/ah-ladder"))?.json()?)
+    }
+    pub fn guild_version(&self) -> Result<String> {
+        let v: Value = self.send(self.req(reqwest::Method::GET, "/api/addon/guild/version"))?.json()?;
+        match (v["build"].as_str(), v["version"].as_str()) {
+            (Some(b), Some(ver)) => Ok(format!("{b}/{ver}")),
+            (Some(b), None) => Ok(b.into()),
+            _ => bail!("version reply has no build"),
+        }
+    }
+    pub fn guild_zip(&self) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/addon/guild.zip"))?.take(64 << 20).read_to_end(&mut out)?;
+        Ok(out)
+    }
+    /// Signed site updates for the addon (`GET /api/sync/updates`): only payloads that pass `update_ok`, at most `MAX_UPDATES`.
+    pub fn updates(&self) -> Result<Vec<String>> {
+        let v: Value = self.send(self.req(reqwest::Method::GET, "/api/sync/updates").query(&[("since", "0")]))?.json()?;
+        Ok(v["updates"].as_array().map(|a| a.iter().filter_map(|u| u["payload"].as_str()).filter(|p| update_ok(p)).take(MAX_UPDATES).map(String::from).collect()).unwrap_or_default())
+    }
+    /// One John question: `snapshot` = the reassembled TSJ1 payload (base64url of the snapshot JSON)
+    pub fn ask_relay(&self, session: &str, id: &str, snapshot: &str) -> Result<()> {
+        self.send(self.req(reqwest::Method::POST, "/api/ai/ask/relay").json(&json!({ "session": session, "id": id, "snapshot": snapshot })))?;
+        Ok(())
+    }
+    /// Long-poll: returns as soon as there are answers after `after`, or empty after about `wait` seconds.
+    pub fn answers(&self, after: &str, wait: u64) -> Result<Answers> {
+        let r = self.req(reqwest::Method::GET, "/api/ai/ask/answers").query(&[("after", after), ("wait", &wait.to_string())]).timeout(Duration::from_secs(wait + 15));
+        Ok(self.send(r)?.json()?)
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::update_ok;
+    #[test]
+    fn whitelist() {
+        assert!(update_ok("0123456789abcdef.abc-_Z9.x_y-"));
+        for bad in ["0123456789abcde.a.b", "0123456789ABCDEF.a.b", "0123456789abcdef.a.b.c", "0123456789abcdef.a", "0123456789abcdef..b", "0123456789abcdef.a\"b.c", "0123456789abcdef.a]].c", "0123456789abcdef.a.b\n", "0123456789abcdef.a.b=", ""] {
+            assert!(!update_ok(bad), "{bad}");
+        }
+        assert!(!update_ok(&format!("0123456789abcdef.{}.b", "a".repeat(16000))));
+        assert!(update_ok(&format!("0123456789abcdef.{}.b", "a".repeat(15900))));
+    }
+}

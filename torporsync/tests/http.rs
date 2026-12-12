@@ -1,0 +1,947 @@
+//! Client flows against a mock aggro.torpor.dk (tiny_http). The real server does not have these routes yet:
+//! docs/plans/2026-12-07-sync-protocol.md, section "TorporSync", is the contract both sides build to.
+use std::{fs, sync::{Arc, Mutex}, time::Duration};
+use torporsync::{api::{self, Answer, Api}, config::Dirs, down, inbox, run, up};
+
+type Rec = (String, String, Option<String>, String); // method, url, authorization, body
+type Handler = dyn Fn(&Rec) -> (u16, Vec<u8>) + Send + Sync;
+
+struct Mock {
+    base: String,
+    log: Arc<Mutex<Vec<Rec>>>,
+}
+
+fn mock(h: impl Fn(&Rec) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Mock {
+    let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", srv.server_addr().to_ip().unwrap());
+    let log = Arc::new(Mutex::new(vec![]));
+    let (l2, h): (_, Arc<Handler>) = (log.clone(), Arc::new(h));
+    std::thread::spawn(move || {
+        for mut r in srv.incoming_requests() {
+            let mut body = String::new();
+            let _ = std::io::Read::read_to_string(r.as_reader(), &mut body);
+            let auth = r.headers().iter().find(|x| x.field.equiv("Authorization")).map(|x| x.value.to_string());
+            let rec = (r.method().to_string(), r.url().to_string(), auth, body);
+            let (code, out) = h(&rec);
+            l2.lock().unwrap().push(rec);
+            let _ = r.respond(tiny_http::Response::from_data(out).with_status_code(code));
+        }
+    });
+    Mock { base, log }
+}
+
+fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    for (n, c) in files {
+        w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(c.as_bytes()).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn json(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
+}
+const FAST: [Duration; 3] = [Duration::from_millis(1), Duration::from_millis(1), Duration::from_millis(1)];
+
+#[test]
+fn link_polls_until_token_and_stores_it() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let n = Arc::new(Mutex::new(0));
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/sync/link/start" => (200, json(r#"{"code":"ABCD-EFGH","poll":"sekret","expiresIn":30}"#)),
+        "/api/sync/link/poll" => {
+            let mut n = n.lock().unwrap();
+            *n += 1;
+            if *n < 3 { (202, json(r#"{"pending":true}"#)) } else { (200, json(r#"{"token":"tok123"}"#)) }
+        }
+        _ => (404, vec![]),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let opened = Arc::new(Mutex::new(String::new()));
+    let o2 = opened.clone();
+    run::link(&d, &Api::new(&m.base, None), move |u| *o2.lock().unwrap() = u.into(), Duration::from_millis(5)).unwrap();
+    assert_eq!(d.token_get().as_deref(), Some("tok123"));
+    assert_eq!(*opened.lock().unwrap(), format!("{}/#/me?link=ABCD-EFGH", m.base));
+    let polls: Vec<_> = m.log.lock().unwrap().iter().filter(|r| r.1.ends_with("/poll")).map(|r| r.3.clone()).collect();
+    assert_eq!(polls.len(), 3);
+    assert!(polls[0].contains("sekret"));
+    // no secret reaches the log
+    let log = fs::read_to_string(d.data.join("torporsync.log")).unwrap_or_default();
+    assert!(!log.contains("tok123") && !log.contains("sekret"));
+}
+
+#[test]
+fn upload_sends_new_exports_once_with_token_and_retries_503() {
+    let fails = Arc::new(Mutex::new(1));
+    let f2 = fails.clone();
+    let m = mock(move |r| {
+        if r.1 == "/api/import" {
+            let mut f = f2.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                return (503, json("busy"));
+            }
+            return (200, json(r#"{"ok":true}"#));
+        }
+        if r.1 == "/api/sync/relay" {
+            return (200, json(r#"{"acked":["kid1.abcd1234"],"rejected":[]}"#));
+        }
+        (404, vec![])
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("wow/WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    let f = sv.join("TorporSim.lua");
+    fs::write(&f, r#"TorporSimDB = { ["chars"] = { ["A-R"] = { ["charJson"] = "{\"name\":\"A\"}" } }, ["relay"] = { ["inbox"] = { ["abcd1234"] = { ["kid"] = "kid1", ["b"] = "QQ" } } } }"#).unwrap();
+    let api = Api::new(&m.base, Some("tok123".into()));
+    let (n, acked) = up::upload_file(&api, &d, &f, &FAST).unwrap();
+    assert_eq!((n, acked), (1, vec!["kid1.abcd1234".to_string()]));
+    let (n, _) = up::upload_file(&api, &d, &f, &FAST).unwrap(); // unchanged: not sent again
+    assert_eq!(n, 0);
+    let log = m.log.lock().unwrap();
+    let imports: Vec<_> = log.iter().filter(|r| r.1 == "/api/import").collect();
+    assert_eq!(imports.len(), 2); // 503, then ok
+    assert_eq!(imports[1].2.as_deref(), Some("Bearer tok123"));
+    assert!(imports[1].3.contains("TSIM-CHAR1:"));
+    let l = fs::read_to_string(d.data.join("torporsync.log")).unwrap_or_default();
+    assert!(!l.contains("tok123"));
+}
+
+#[test]
+fn relay_acks_are_kid_dot_bid_rejected_blobs_are_dropped_and_a_5xx_backs_off() {
+    let calls = Arc::new(Mutex::new(0));
+    let c2 = calls.clone();
+    let m = mock(move |r| {
+        if r.1 != "/api/sync/relay" {
+            return (404, vec![]);
+        }
+        let mut c = c2.lock().unwrap();
+        *c += 1;
+        if *c == 1 { (503, json("busy")) } else { (200, json(r#"{"acked":["kid1.abcd1234"],"rejected":[{"id":"kid2.ef56gh78","reason":"bad_seal"}]}"#)) }
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("wow/WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    let f = sv.join("TorporSim.lua");
+    fs::write(&f, r#"TorporSimDB = { ["relay"] = { ["inbox"] = { ["abcd1234"] = { ["kid"] = "kid1", ["b"] = "QQ" }, ["ef56gh78"] = { ["kid"] = "kid2", ["b"] = "QQ" } } } }"#).unwrap();
+    let api = Api::new(&m.base, Some("t".into()));
+    let (_, mut acked) = up::upload_file(&api, &d, &f, &FAST).unwrap();
+    assert_eq!(*calls.lock().unwrap(), 2, "the 503 is retried after a delay");
+    acked.sort();
+    assert_eq!(acked, vec!["kid1.abcd1234".to_string(), "kid2.ef56gh78".to_string()], "the rejected blob is dropped too");
+    let addons = t.path().join("AddOns");
+    fs::create_dir_all(addons.join("TorporSim_Guild")).unwrap();
+    inbox::write_sync(&addons, &acked).unwrap();
+    let s = fs::read_to_string(addons.join("TorporSim_Guild/Sync.lua")).unwrap();
+    assert!(s.contains(r#""kid1.abcd1234""#) && s.contains(r#""kid2.ef56gh78""#), "{s}");
+}
+
+#[test]
+fn a_4xx_is_not_retried() {
+    let m = mock(|_| (400, json("bad")));
+    let api = Api::new(&m.base, Some("t".into()));
+    assert!(api::retry(&FAST, || api.import("TSIM-CHAR1:x")).is_err());
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn guild_zip_installed_only_when_the_build_changes() {
+    let zip = make_zip(&[("TorporSim_Guild/TorporSim_Guild.toc", "v1"), ("TorporSim_Guild/Data.lua", "x")]);
+    let build = Arc::new(Mutex::new("2026-12-07".to_string()));
+    let b2 = build.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/addon/guild/version" => (200, json(&format!(r#"{{"build":"{}"}}"#, b2.lock().unwrap()))),
+        "/api/addon/guild.zip" => (200, zip.clone()),
+        _ => (404, vec![]),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let ad = t.path().join("AddOns");
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    fs::write(ad.join("TorporSim_Guild/old.lua"), "old").unwrap();
+    let api = Api::new(&m.base, Some("t".into()));
+    assert!(down::sync_guild(&api, &d, &ad, &FAST).unwrap());
+    assert!(ad.join("TorporSim_Guild/Data.lua").is_file() && !ad.join("TorporSim_Guild/old.lua").exists());
+    assert!(ad.join("TorporSim_Guild.bak/old.lua").is_file());
+    assert!(!down::sync_guild(&api, &d, &ad, &FAST).unwrap());
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1.ends_with(".zip")).count(), 1);
+    *build.lock().unwrap() = "2026-12-08".into();
+    assert!(down::sync_guild(&api, &d, &ad, &FAST).unwrap());
+}
+
+#[test]
+fn ask_relay_and_answers_land_in_inbox_slots() {
+    let m = mock(|r| match r.1.split('?').next().unwrap() {
+        "/api/ai/ask/relay" => (202, json("{}")),
+        "/api/ai/ask/answers" => (200, json(r#"{"answers":[{"id":"q1","ts":5,"text":"hej"},{"id":"q2","ts":6,"text":"yo","guide":"TSIM-GUIDE1:x.00"}],"cursor":"c2"}"#)),
+        _ => (404, vec![]),
+    });
+    let api = Api::new(&m.base, Some("t".into()));
+    api.ask_relay("sess1234", "q0001", "Zm9v").unwrap();
+    let b = m.log.lock().unwrap()[0].3.clone();
+    assert!(b.contains("\"session\":\"sess1234\"") && b.contains("\"snapshot\":\"Zm9v\""));
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let r = api.answers("c1", 1).unwrap();
+    assert_eq!(r.cursor, "c2");
+    assert!(m.log.lock().unwrap()[1].1.contains("after=c1&wait=1"));
+    let ad = t.path().join("AddOns");
+    d.update_state(|st| {
+        inbox::note_ask(st, "q1", 1, 1000, vec![]);
+        inbox::note_ask(st, "q2", 1, 1000, vec![]);
+    })
+    .unwrap();
+    // q1 answered 1 s after its strip (read at +3 s: slot 1), q2 8 s after (read at +12 s: slot 2)
+    for (a, at) in r.answers.into_iter().zip([1001.0, 1008.0]) {
+        d.update_state(|st| inbox::deliver_with(&ad, st, &a, None, at)).unwrap().unwrap();
+    }
+    assert!(fs::read_to_string(ad.join("TorporSim_Inbox01/Inbox.lua")).unwrap().contains("text = \"hej\""));
+    assert!(fs::read_to_string(ad.join("TorporSim_Inbox02/Inbox.lua")).unwrap().contains("guide = \"TSIM-GUIDE1:x.00\""));
+    assert_eq!(d.load_state().used_slots, vec![1, 2]);
+    let _ = Answer { id: String::new(), ts: 0, text: String::new(), guide: None, ..Default::default() };
+}
+
+#[test]
+fn relay_goes_up_in_batches_of_eight_so_the_server_body_cap_is_never_hit() {
+    let sizes = Arc::new(Mutex::new(vec![]));
+    let s2 = sizes.clone();
+    let m = mock(move |r| {
+        let v: serde_json::Value = serde_json::from_str(&r.3).unwrap();
+        let ids: Vec<String> = v["blobs"].as_array().unwrap().iter().map(|b| format!("{}.{}", b["kid"].as_str().unwrap(), b["bid"].as_str().unwrap())).collect();
+        s2.lock().unwrap().push(ids.len());
+        (200, json(&serde_json::json!({ "acked": ids, "rejected": [] }).to_string()))
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    let f = sv.join("TorporSim.lua");
+    let blobs: Vec<String> = (0..20).map(|i| format!(r#"["bid{i:05}"] = {{ ["kid"] = "kid1", ["b"] = "QQ" }}"#)).collect();
+    fs::write(&f, format!(r#"TorporSimDB = {{ ["relay"] = {{ ["inbox"] = {{ {} }} }} }}"#, blobs.join(", "))).unwrap();
+    let (_, acked) = up::upload_file(&Api::new(&m.base, Some("t".into())), &d, &f, &FAST).unwrap();
+    assert_eq!(*sizes.lock().unwrap(), vec![8, 8, 4]);
+    assert_eq!(acked.len(), 20);
+}
+
+#[test]
+fn activity_is_posted_once_per_change_with_token_and_survives_errors() {
+    let m = mock(|r| if r.1 == "/api/sync/activity" { (200, json(r#"{"stored":2}"#)) } else { (404, json("")) });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let item = |w: &str, ts: u64| format!(r#"{{ ["who"] = "{w}", ["type"] = "lvl", ["ts"] = {ts}, ["text"] = "hit 20" }}"#);
+    fs::write(sv.join("TorporSim.lua"), format!(r#"TorporSimDB = {{ ["activityOut"] = {{ {}, {} }} }}"#, item("Ann", now - 5), item("Bo", now - 9))).unwrap();
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut last = None;
+    up::post_activity(&api, &d, t.path(), &mut last);
+    up::post_activity(&api, &d, t.path(), &mut last); // unchanged: no second post
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["items"][0]["who"], "Ann");
+    }
+    fs::write(sv.join("TorporSim.lua"), format!(r#"TorporSimDB = {{ ["activityOut"] = {{ {} }} }}"#, item("Cy", now - 1))).unwrap();
+    up::post_activity(&api, &d, t.path(), &mut last);
+    assert_eq!(m.log.lock().unwrap().len(), 2);
+    // a failing server: logged, hash not stored, so it is retried next time
+    let bad = mock(|_| (400, json("no")));
+    let mut l2 = None;
+    up::post_activity(&Api::new(&bad.base, Some("t".into())), &d, t.path(), &mut l2);
+    assert!(l2.is_none());
+}
+
+fn trail_sv(chars: &[(&str, usize, usize)]) -> String {
+    // (name, chunk count, d points per chunk)
+    let cs: Vec<String> = chars.iter().map(|(n, k, pts)| {
+        let d = vec!["1,2,3"; *pts].join(";");
+        let ch: Vec<String> = (0..*k).map(|i| format!(r#"{{ ["m"] = {i}, ["s"] = 1000, ["w"] = 1, ["i"] = "Zone", ["d"] = "{d}" }}"#)).collect();
+        format!(r#"["{n}"] = {{ ["trail"] = {{ ["v"] = 1, ["chunks"] = {{ {} }} }} }}"#, ch.join(", "))
+    }).collect();
+    format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["trail"] = true }} }}, ["chars"] = {{ {} }} }}"#, cs.join(", ")) // "Upload my trail" given
+}
+
+fn trail_setup(sv_text: &str) -> (tempfile::TempDir, Dirs, std::path::PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    fs::write(sv.join("TorporSim.lua"), sv_text).unwrap();
+    let f = sv.join("TorporSim.lua");
+    (t, d, f)
+}
+
+#[test]
+fn trail_parses_batches_uploads_only_grown_and_survives_restart() {
+    let m = mock(|r| if r.1 == "/api/sync/trail" { (200, json(r#"{"stored":1}"#)) } else { (404, json("")) });
+    let (t, d, f) = trail_setup(&trail_sv(&[("Ann-Realm", 120, 1)]));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    {
+        let log = m.log.lock().unwrap();
+        let sizes: Vec<usize> = log.iter().map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()["chunks"].as_array().unwrap().len()).collect();
+        assert_eq!(sizes, vec![50, 50, 20]);
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["char"], "Ann-Realm");
+        assert_eq!(v["chunks"][0], serde_json::json!({"m":0,"s":1000,"w":1,"i":"Zone","d":"1,2,3"}));
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+    }
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st); // nothing new
+    assert_eq!(m.log.lock().unwrap().len(), 3);
+    // restart: state comes from disk; one chunk grew, the others are gone from the file
+    fs::write(&f, trail_sv(&[("Ann-Realm", 1, 2)])).unwrap();
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 4);
+    assert_eq!(st.sent.len(), 1);
+    assert_eq!(torporsync::trail::TrailState::load(&d).sent.len(), 1);
+}
+
+#[test]
+fn trail_batches_stay_under_the_byte_cap_and_invalid_chunks_are_skipped() {
+    let m = mock(|_| (200, json(r#"{"stored":1}"#)));
+    // 20 chunks of ~60 KB = ~1.2 MB -> at least 2 requests, each <= 900 KB
+    let mut text = trail_sv(&[("Ann-Realm", 20, 10000)]);
+    text.push_str(r#"
+TorporSimDB2 = { ["chars"] = { ["Bad-Realm"] = { ["trail"] = { ["chunks"] = { { ["m"] = 0, ["s"] = 1, ["d"] = "oops" } } } } } }"#);
+    let (t, d, _) = trail_setup(&text);
+    let mut st = torporsync::trail::TrailState::default();
+    torporsync::trail::post_trail(&Api::new(&m.base, Some("t".into())), &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    assert!(log.len() >= 2);
+    assert!(log.iter().all(|r| r.3.len() <= 900 * 1024 && !r.3.contains("Bad-Realm")));
+    assert_eq!(st.sent.len(), 20);
+}
+
+#[test]
+fn trail_403_skips_that_character_for_the_session() {
+    let m = mock(|r| if r.3.contains("Ann-Realm") { (403, json("no")) } else { (200, json(r#"{"stored":1}"#)) });
+    let (t, d, _) = trail_setup(&trail_sv(&[("Ann-Realm", 1, 1), ("Bo-Realm", 1, 1)]));
+    let api = Api::new(&m.base, Some("t".into()));
+    let mut st = torporsync::trail::TrailState::default();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.3.contains("Ann-Realm")).count(), 1);
+    assert_eq!(log.iter().filter(|r| r.3.contains("Bo-Realm")).count(), 1);
+}
+
+fn journey_sv(n: usize, from: i64) -> String {
+    let ev: Vec<String> = (0..n).map(|i| format!(r#"{{ ["k"] = "zone", ["t"] = {}, ["lv"] = 5, ["z"] = "Zone", ["src"] = "fj" }}"#, from + i as i64)).collect();
+    format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-Realm"] = {{ ["journey"] = {{ ["v"] = 1, ["events"] = {{ {} }} }} }} }} }}"#, ev.join(", "))
+}
+
+#[test]
+fn journey_batches_uploads_only_new_and_survives_restart() {
+    let m = mock(|r| if r.1 == "/api/sync/journey" { (200, json(r#"{"stored":1}"#)) } else { (404, json("")) });
+    let (t, d, f) = trail_setup(&journey_sv(1200, 100));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::journey::JourneyState::load(&d);
+    torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    {
+        let log = m.log.lock().unwrap();
+        let sizes: Vec<usize> = log.iter().map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()["events"].as_array().unwrap().len()).collect();
+        assert_eq!(sizes, vec![500, 500, 200]);
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["char"], "Ann-Realm");
+        assert_eq!(v["events"][0], serde_json::json!({"k":"zone","t":100,"lv":5,"z":"Zone","src":"fj"}));
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+    }
+    torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 3);
+    fs::write(&f, journey_sv(1202, 100)).unwrap(); // two newer events; restart
+    let mut st = torporsync::journey::JourneyState::load(&d);
+    assert_eq!(st.sent["Ann-Realm"], 1299);
+    torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&log[3].3).unwrap()["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn journey_403_skips_that_character_for_the_session() {
+    let m = mock(|_| (403, json("no")));
+    let (t, d, _) = trail_setup(&journey_sv(2, 1));
+    let api = Api::new(&m.base, Some("t".into()));
+    let mut st = torporsync::journey::JourneyState::default();
+    torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+    assert!(st.sent.is_empty());
+}
+
+// review 2026-12-09: the live guild server has no /api/sync/journey yet; a 404 must not be retried (and logged) on every pass
+#[test]
+fn journey_404_no_route_is_not_retried_for_the_session() {
+    let m = mock(|_| (404, json("")));
+    let (t, d, _) = trail_setup(&journey_sv(2, 1));
+    let api = Api::new(&m.base, Some("t".into()));
+    let mut st = torporsync::journey::JourneyState::default();
+    for _ in 0..3 {
+        torporsync::journey::post_journey(&api, &d, t.path(), &mut st);
+    }
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+    assert!(st.sent.is_empty());
+}
+
+#[test]
+fn positions_upload_only_when_changed_and_drop_invalid() {
+    let m = mock(|r| if r.1 == "/api/sync/positions" { (200, json(r#"{"stored":1}"#)) } else { (404, json("")) });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sv = format!(r#"TorporSimDB = {{ ["guildPos"] = {{ ["Ann-Smith"] = {{ ["t"] = {now}, ["src"] = "addon", ["zone"] = "Barrens", ["x"] = 0.5, ["y"] = 0.4 }}, ["Bo"] = {{ ["t"] = 5, ["src"] = "addon", ["zone"] = "Old" }} }}, ["mapBounds"] = {{ [33] = {{ ["xMin"] = 1, ["xMax"] = 2, ["yMin"] = 3, ["yMax"] = 4 }} }} }}"#);
+    let (t, d, f) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::positions::PosState::default();
+    torporsync::positions::post_positions(&api, &d, t.path(), &mut st);
+    torporsync::positions::post_positions(&api, &d, t.path(), &mut st); // unchanged
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["name"], "Ann-Smith");
+        assert_eq!(v["mapBounds"]["33"], serde_json::json!([1.0, 2.0, 3.0, 4.0]));
+    }
+    fs::write(&f, sv.replace("Barrens", "Elwynn")).unwrap();
+    torporsync::positions::post_positions(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 2);
+}
+
+fn runs_sv(n: usize, from: i64) -> String {
+    let r: Vec<String> = (0..n).map(|i| format!(r#"{{ ["id"] = "dm-{w}", ["inst"] = "dm", ["title"] = "Deadmines", ["when"] = {w}, ["dur"] = 900, ["bosses"] = 6, ["deaths"] = 0, ["flawless"] = false, ["src"] = "ts", ["slots"] = {{ {{ ["name"] = "Ann Bo", ["class"] = "SHAMAN" }} }} }}"#, w = from + i as i64)).collect();
+    format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-Bo"] = {{ ["runs"] = {{ {} }}, ["trophies"] = {{ {{ ["id"] = "t1", ["name"] = "Cup", ["when"] = 50 }} }} }} }} }}"#, r.join(", "))
+}
+
+#[test]
+fn runs_batch_upload_only_new_trophies_once_and_survive_restart() {
+    let m = mock(|r| if r.1 == "/api/sync/runs" { (200, json(r#"{"stored":1}"#)) } else { (404, json("")) });
+    let (t, d, f) = trail_setup(&runs_sv(250, 100));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::runs::RunsState::load(&d);
+    torporsync::runs::post_runs(&api, &d, t.path(), &mut st);
+    {
+        let log = m.log.lock().unwrap();
+        let v: Vec<serde_json::Value> = log.iter().map(|r| serde_json::from_str(&r.3).unwrap()).collect();
+        assert_eq!(v.iter().map(|x| x["runs"].as_array().unwrap().len()).collect::<Vec<_>>(), vec![200, 50]);
+        assert_eq!((v[0]["trophies"].as_array().unwrap().len(), v[1]["trophies"].as_array().unwrap().len()), (1, 0));
+        assert_eq!(v[0]["char"], "Ann-Bo");
+    }
+    torporsync::runs::post_runs(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 2);
+    fs::write(&f, runs_sv(251, 100)).unwrap();
+    let mut st = torporsync::runs::RunsState::load(&d);
+    torporsync::runs::post_runs(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    let v: serde_json::Value = serde_json::from_str(&log[2].3).unwrap();
+    assert_eq!((v["runs"].as_array().unwrap().len(), v["trophies"].as_array().unwrap().len()), (1, 0));
+}
+
+#[test]
+fn runs_403_skips_that_character_for_the_session() {
+    let m = mock(|_| (403, json("no")));
+    let (t, d, _) = trail_setup(&runs_sv(2, 1));
+    let api = Api::new(&m.base, Some("t".into()));
+    let mut st = torporsync::runs::RunsState::default();
+    torporsync::runs::post_runs(&api, &d, t.path(), &mut st);
+    torporsync::runs::post_runs(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+    assert!(st.sent.is_empty());
+}
+
+#[test]
+fn site_updates_keep_24_so_every_kind_with_8_market_chunks_reaches_the_addon() {
+    // the server's whole set is 20 updates (11 kinds, market, mkt1..mkt8): a 16 cap cut mkt5..mkt8 every time
+    let ups: Vec<String> = (0..30).map(|i| format!("0123456789abcdef.sig{i}.json{i}")).collect();
+    let body = serde_json::json!({ "updates": ups.iter().map(|p| serde_json::json!({ "kind": "x", "ts": 1, "payload": p })).collect::<Vec<_>>() }).to_string();
+    let m = mock(move |r| if r.1.starts_with("/api/sync/updates") { (200, json(&body)) } else { (404, vec![]) });
+    let got = Api::new(&m.base, Some("t".into())).updates().unwrap();
+    assert_eq!(got, ups[..24]);
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join(down::ADDON)).unwrap();
+    inbox::write_sync_with(t.path(), &[], Some(&ups)).unwrap();
+    let s = fs::read_to_string(t.path().join(down::ADDON).join("Sync.lua")).unwrap();
+    assert!(s.contains("\"0123456789abcdef.sig23.json23\"") && !s.contains("sig24"), "{s}");
+}
+
+#[test]
+fn trail_half_written_savedvariables_keep_the_sent_state() {
+    // the game writes SavedVariables on /reload or logout; a read mid-write must not forget what was uploaded
+    let m = mock(|_| (200, json(r#"{"stored":1}"#)));
+    let (t, d, f) = trail_setup(&trail_sv(&[("Ann-Realm", 3, 1)]));
+    let api = Api::new(&m.base, Some("t".into()));
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(st.sent.len(), 3);
+    let full = fs::read_to_string(&f).unwrap();
+    fs::write(&f, &full[..full.len() / 2]).unwrap(); // half-written
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(st.sent.len(), 3, "a file that does not parse must not purge the sent-state");
+    fs::write(&f, &full).unwrap();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 1, "nothing is uploaded twice");
+}
+
+#[test]
+fn order_outbox_goes_up_once_and_its_answer_lands_in_sync_lua() {
+    let m = mock(|r| match r.1.as_str() {
+        "/api/sync/orders" => (200, json(r#"{"acked":["ord00001"],"rejected":[{"id":"clm00002","reason":"over_remaining"}]}"#)),
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["ordersOut"] = { ["ord00001"] = { ["kind"] = "order", ["char"] = "Mem Ber", ["t"] = 1, ["lines"] = { { ["itemId"] = 13446, ["qty"] = 5, ["price"] = 12000 } } },
+        ["clm00002"] = { ["kind"] = "claim", ["char"] = "Mem Ber", ["t"] = 2, ["orderId"] = 41, ["itemId"] = 13444 }, ["clm00003"] = { ["kind"] = "claim", ["char"] = "Mem Ber", ["t"] = 3, ["orderId"] = 41, ["itemId"] = 13445 } } }"#;
+    let (t, d, _f) = trail_setup(sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut done = std::collections::HashSet::new();
+    let ids = torporsync::orders::post_orders(&api, &d, t.path(), &mut done);
+    assert_eq!(ids, vec!["o.ord00001", "x.clm00002.over_remaining"]);
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"), "sent with the sync token");
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().iter().map(|x| x["oid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["ord00001", "clm00002", "clm00003"]);
+        assert_eq!(v["items"][0]["lines"][0]["price"], 12000);
+    }
+    // answered ones are not sent again; clm00003 (in neither list: the hourly limit) is
+    torporsync::orders::post_orders(&api, &d, t.path(), &mut done);
+    {
+        let log = m.log.lock().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&log[1].3).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().iter().map(|x| x["oid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["clm00003"]);
+    }
+    // the ids go into Sync.lua's acked list next to relay ids
+    let ad = t.path().join("Interface/AddOns");
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    inbox::write_sync(&ad, &[ids, vec!["kid1.bid1".into()]].concat()).unwrap();
+    let s = fs::read_to_string(ad.join("TorporSim_Guild/Sync.lua")).unwrap();
+    assert!(s.contains(r#"acked = { "o.ord00001", "x.clm00002.over_remaining", "kid1.bid1" }"#), "{s}");
+    // a server error leaves everything for the next upload
+    let m2 = mock(|_| (503, json("")));
+    let api2 = Api::new(&m2.base, Some("tok".into()));
+    assert!(torporsync::orders::post_orders(&api2, &d, t.path(), &mut std::collections::HashSet::new()).is_empty());
+}
+
+#[test]
+fn prices_go_up_as_deltas_with_consent_and_the_master_lands_in_the_guild_addon() {
+    static FAIL_FORGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true); // the first ladder forget fails
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/prices") => (200, json(r#"{"stored":{"raw":1,"daily":1}}"#)),
+        ("DELETE", "/api/sync/prices") => (200, json(r#"{"forgotten":2}"#)),
+        ("POST", "/api/sync/ah-ladder") => (200, json(r#"{"stored":1}"#)),
+        ("DELETE", "/api/sync/ah-ladder") if FAIL_FORGET.swap(false, std::sync::atomic::Ordering::SeqCst) => (503, json("")),
+        ("DELETE", "/api/sync/ah-ladder") => (200, json(r#"{"forgotten":1}"#)),
+        ("GET", "/api/sync/prices/master") => (200, json(r#"{"v":1,"at":9,"realm":"pvp","bytes":20,"ah":{"Alliance":{"13446":"fg,2o,2p,2q,2p,4,3;"}}}"#)),
+        _ => (404, json("")),
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let b36 = |mut n: u64| { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o };
+    let at = |s: u64| b36(now - s);
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvP-Alliance"] = {{ [13446] = {{ ["r"] = "{},2s,32,5,0;{},2s,32,5,0,i;", ["d"] = "{},2o,2p,2q,2p,4,3;" }} }} }} }}, ["ah"] = {{ ["PvP-Alliance"] = {{ ["full"] = true, ["at"] = {}, ["dist"] = {{ [2589] = {{ 10, 5, 12, 20 }} }} }} }} }}"#, at(100), at(50), b36(now / 86400 - 5), now - 60);
+    let (t, d, f) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::prices::post_prices(&api, &d, t.path());
+    torporsync::prices::post_prices(&api, &d, t.path()); // nothing new: no second call
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 2, "prices + the scan's ladders, once");
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+        assert_eq!(log[1].1, "/api/sync/ah-ladder");
+        let l: serde_json::Value = serde_json::from_str(&log[1].3).unwrap();
+        assert_eq!(l, serde_json::json!({ "realm": "PvP", "ah": "Alliance", "at": now - 60, "items": [[2589, 10, 5, 12, 20]] }));
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!((v["realm"].as_str(), v["ah"].as_str()), (Some("PvP"), Some("Alliance")));
+        assert_eq!(v["raw"].as_array().unwrap().len(), 1, "the imported point stays private");
+        assert_eq!(v["daily"][0], serde_json::json!([13446, now / 86400 - 5, 96, 97, 98, 4, 3]));
+    }
+    // consent off: nothing more goes up even with new points; a failed ladder forget (503) keeps the marks, so the next pass asks
+    // again, and once both are forgotten nothing more is asked
+    fs::write(&f, sv.replace("[\"prices\"] = true }", "[\"prices\"] = false }").replace(&at(100), &at(10))).unwrap();
+    torporsync::prices::post_prices(&api, &d, t.path());
+    assert!(!d.load_state().price_marks.is_empty(), "the ladder forget failed: marks kept");
+    torporsync::prices::post_prices(&api, &d, t.path());
+    torporsync::prices::post_prices(&api, &d, t.path());
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.iter().skip(1).map(|r| format!("{} {}", r.0, r.1)).collect::<Vec<_>>(),
+            ["POST /api/sync/ah-ladder", "DELETE /api/sync/ah-ladder", "DELETE /api/sync/prices", "DELETE /api/sync/ah-ladder", "DELETE /api/sync/prices"]);
+    }
+    assert_eq!(d.load_state().price_marks.keys().filter(|k| !k.starts_with("forgot|")).count(), 0);
+    // down: the master in TorporSim_Guild/PriceMaster.lua, put back after a guild-addon replace
+    let ad = t.path().join("Interface/AddOns");
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    let n = torporsync::prices::sync_master(&api, &d, &ad).unwrap();
+    let s = fs::read_to_string(ad.join("TorporSim_Guild/PriceMaster.lua")).unwrap();
+    assert_eq!(n, s.len());
+    assert!(s.starts_with("TorporSimPriceMaster = { v = 1, at = 9, realm = \"pvp\"") && s.contains("[13446]=\"fg,2o,2p,2q,2p,4,3;\""), "{s}");
+    fs::remove_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    torporsync::prices::restore(&d, &ad).unwrap();
+    assert_eq!(fs::read_to_string(ad.join("TorporSim_Guild/PriceMaster.lua")).unwrap(), s);
+}
+
+#[test]
+fn a_big_first_price_upload_resumes_after_a_429_instead_of_starting_over() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let posts = Arc::new(AtomicUsize::new(0));
+    let p2 = posts.clone();
+    let m = mock(move |r| match (r.0.as_str(), p2.fetch_add(usize::from(r.0 == "POST"), Ordering::SeqCst)) {
+        ("POST", 1) => (429, json(r#"{"error":"rate_limited"}"#)),
+        _ => (200, json(r#"{"stored":{}}"#)),
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let b36 = |mut n: u64| { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o };
+    let (a1, a2) = (b36(now - 7200), b36(now - 60));
+    let items: String = (1..=12000).map(|i| format!("[{i}] = {{ [\"r\"] = \"{a1},2s,32,5,0;{a2},2t,33,5,0;\" }},")).collect();
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvP-Horde"] = {{ {items} }} }} }} }}"#);
+    let (t, d, _) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::prices::post_prices(&api, &d, t.path()); // chunk 1 stored, chunk 2 refused
+    let rows = |i: usize| { let l = m.log.lock().unwrap(); serde_json::from_str::<serde_json::Value>(&l[i].3).unwrap()["raw"].as_array().unwrap().len() };
+    assert_eq!((rows(0), rows(1)), (15000, 9000));
+    torporsync::prices::post_prices(&api, &d, t.path()); // goes on from the second scan, not from the start
+    assert_eq!(rows(2), 12000);
+    torporsync::prices::post_prices(&api, &d, t.path());
+    assert_eq!(m.log.lock().unwrap().len(), 3, "all up: nothing more");
+}
+
+#[test]
+fn a_refused_book_does_not_block_the_next_one() {
+    let m = mock(|r| if r.3.contains("\"PvE\"") { (400, json(r#"{"error":"wrong_realm"}"#)) } else { (200, json(r#"{"stored":{}}"#)) });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let b36 = |mut n: u64| { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o };
+    let a = b36(now - 60);
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvE-Alliance"] = {{ [1] = {{ ["r"] = "{a},2s,32,5,0;" }} }}, ["PvP-Horde"] = {{ [1] = {{ ["r"] = "{a},2s,32,5,0;" }} }} }} }} }}"#);
+    let (t, d, _) = trail_setup(&sv);
+    torporsync::prices::post_prices(&Api::new(&m.base, Some("tok".into())), &d, t.path());
+    let log = m.log.lock().unwrap();
+    assert!(log.iter().any(|r| r.3.contains("\"PvP\"")), "the guild realm's book went up");
+}
+
+#[test]
+fn farm_loot_goes_up_with_consent_once_per_change_and_is_forgotten_when_withdrawn() {
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/farms") => (200, json(r#"{"stored":1,"rejected":0}"#)),
+        ("DELETE", u) if u.starts_with("/api/sync/farms?src=") => (200, json(r#"{"forgotten":1}"#)),
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["comms"] = { ["consent"] = { ["farms"] = true } }, ["farmLoot"] = { ["Defias Thug"] = { ["k"] = 20, ["c"] = 400, ["i"] = { [2589] = 7 } } } }"#;
+    let (t, d, f) = trail_setup(sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::farms::post_farms(&api, &d, t.path());
+    torporsync::farms::post_farms(&api, &d, t.path()); // unchanged: no second call
+    fs::write(&f, sv.replace("= 20,", "= 21,")).unwrap();
+    torporsync::farms::post_farms(&api, &d, t.path());
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["mobs"], serde_json::json!([{ "n": "Defias Thug", "k": 20, "c": 400, "i": [[2589, 7]] }]));
+        assert_eq!(v["src"].as_str().map(|s| s.len()), Some(16));
+    }
+    fs::write(&f, sv.replace("= true }", "= false }")).unwrap();
+    torporsync::farms::post_farms(&api, &d, t.path());
+    torporsync::farms::post_farms(&api, &d, t.path());
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST", "POST", "DELETE"], "forgotten once");
+    assert_eq!(d.load_state().farm_sent.keys().filter(|k| !k.starts_with("forgot|")).count(), 0);
+}
+
+#[test]
+fn trail_events_upload_once_with_a_time_watermark() {
+    let m = mock(|r| if r.1 == "/api/sync/trail/events" { (200, json(r#"{"stored":2}"#)) } else { (200, json(r#"{"stored":1}"#)) });
+    let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 1000;
+    let ev = |n: usize| (1..=n).map(|i| format!(r#"{{ ["t"] = {}, ["k"] = "pvp", ["n"] = "P{i}" }}"#, t0 + i as u64)).collect::<Vec<_>>().join(", ");
+    let sv = |n: usize| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["trail"] = true }} }}, ["chars"] = {{ ["Ann-Realm"] = {{ ["trail"] = {{ ["chunks"] = {{}}, ["events"] = {{ {} }} }} }} }} }}"#, ev(n));
+    let (t, d, f) = trail_setup(&sv(2));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st); // nothing new
+    fs::write(&f, sv(3)).unwrap();
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    let sent: Vec<usize> = log.iter().map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()["events"].as_array().unwrap().len()).collect();
+    assert_eq!(sent, vec![2, 2], "the watermark's own second is sent again with the new one (server upserts)");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&log[1].3).unwrap()["events"][1]["n"], "P3");
+}
+
+#[test]
+fn trail_events_403_denies_the_character_for_the_session() {
+    let m = mock(|r| if r.1 == "/api/sync/trail/events" { (403, json(r#"{"error":"forbidden"}"#)) } else { (200, json(r#"{"stored":1}"#)) });
+    let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 100;
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["trail"] = true }} }}, ["chars"] = {{ ["Ann-Realm"] = {{ ["trail"] = {{ ["chunks"] = {{}}, ["events"] = {{ {{ ["t"] = {t0}, ["k"] = "pvp" }} }} }} }} }} }}"#);
+    let (t, d, _) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert!(st.denied.contains("Ann-Realm"));
+    assert!(!st.sent.contains_key("Ann-Realm|events"), "nothing marked sent");
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st); // denied: not asked again this session
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn trail_needs_upload_consent_and_turning_it_off_deletes_the_upload() {
+    let m = mock(|r| match r.1.as_str() { "/api/sync/trail/forget" => (200, json(r#"{"deleted":3}"#)), _ => (200, json(r#"{"stored":1}"#)) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 2, 1)]);
+    let no = yes.replace(r#"["trail"] = true"#, r#"["trail"] = false"#);
+    let never = yes.replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    assert_ne!(never, yes);
+    // never asked: nothing goes up, nothing to delete
+    let (t, d, f) = trail_setup(&never);
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail").count(), 0, "off by default: no upload");
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 1, "an old upload this install never tracked is deleted too, once");
+    // ticked: uploads
+    fs::write(&f, &yes).unwrap();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail").count(), 1);
+    // unticked: the server deletes it once, the sent state is cleared (also on disk)
+    fs::write(&f, &no).unwrap();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    let forgets: Vec<_> = log.iter().filter(|r| r.1 == "/api/sync/trail/forget").collect();
+    assert_eq!(forgets.len(), 2, "once before the tick, once after the untick");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&forgets[1].3).unwrap()["char"], "Ann-Realm");
+    assert_eq!(st.sent.keys().cloned().collect::<Vec<_>>(), vec!["Ann-Realm|forgot".to_string()]);
+    assert_eq!(torporsync::trail::TrailState::load(&d).sent.len(), 1);
+}
+
+#[test]
+fn trail_forget_failure_keeps_the_state_and_retries() {
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let f2 = fail.clone();
+    let m = mock(move |r| if r.1 == "/api/sync/trail/forget" && f2.load(std::sync::atomic::Ordering::SeqCst) { (500, json("no")) } else { (200, json(r#"{"stored":1,"deleted":1}"#)) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
+    let (t, d, f) = trail_setup(&yes);
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    fs::write(&f, yes.replace(r#"["trail"] = true"#, r#"["trail"] = false"#)).unwrap();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(st.sent.len(), 1, "a failed delete is not forgotten");
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(st.sent.keys().cloned().collect::<Vec<_>>(), vec!["Ann-Realm|forgot".to_string()]);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 2);
+}
+
+#[test]
+fn trail_consent_is_decided_by_the_newest_file_listing_the_character() {
+    let m = mock(|_| (200, json(r#"{"stored":1,"deleted":0}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
+    let never = yes.replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let (t, d, f) = trail_setup(&yes);
+    let old = t.path().join("WTF/Account/OLD/SavedVariables");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("TorporSim.lua"), &never).unwrap();
+    let day = std::time::Duration::from_secs(86400);
+    fs::File::options().write(true).open(old.join("TorporSim.lua")).unwrap().set_modified(std::time::SystemTime::now() - day).unwrap();
+    let mut st = torporsync::trail::TrailState::load(&d);
+    for _ in 0..3 { torporsync::trail::post_trail(&api, &d, t.path(), &mut st); }
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 0, "a stale folder without consent never deletes");
+        assert_eq!(log.iter().filter(|r| r.1 == "/api/sync/trail").count(), 1, "uploaded once, no churn");
+    }
+    // the newer file now says no (and the stale one is older still): deleted
+    fs::write(&f, yes.replace(r#"["trail"] = true"#, r#"["trail"] = false"#)).unwrap();
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 1);
+}
+
+#[test]
+fn trail_never_deletes_when_the_newest_file_could_not_be_read() {
+    let m = mock(|_| (200, json(r#"{"stored":1,"deleted":0}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
+    let never = yes.replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let (t, d, f) = trail_setup(&yes);
+    let old = t.path().join("WTF/Account/OLD/SavedVariables");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("TorporSim.lua"), &never).unwrap();
+    fs::write(&f, "TorporSimDB = { [\"trail\"] = {").unwrap(); // the game is still writing it
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 0);
+}
+
+#[test]
+fn trail_forget_403_is_not_asked_again_after_a_restart() {
+    let m = mock(|_| (403, json(r#"{"error":"not_yours"}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let never = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let (t, d, _f) = trail_setup(&never);
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    let mut st = torporsync::trail::TrailState::load(&d); // restart: denied is not saved, the marker is
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 1);
+}
+
+#[test]
+fn trail_uploads_nothing_while_the_newest_file_could_not_be_read() {
+    let m = mock(|_| (200, json(r#"{"stored":1,"deleted":0}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
+    let (t, d, f) = trail_setup(&yes);
+    let old = t.path().join("WTF/Account/OLD/SavedVariables");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("TorporSim.lua"), &yes).unwrap(); // an old folder that said yes
+    fs::write(&f, "TorporSimDB = { [\"trail\"] = {").unwrap(); // the newest, mid-write (may say no)
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    assert_eq!(m.log.lock().unwrap().len(), 0, "nothing goes up or is deleted on a partial read");
+}
+
+#[test]
+fn trail_consent_tie_means_no() {
+    let m = mock(|_| (200, json(r#"{"stored":1,"deleted":0}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
+    let never = yes.replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let (t, d, f) = trail_setup(&yes);
+    let old = t.path().join("WTF/Account/OLD/SavedVariables");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("TorporSim.lua"), &never).unwrap();
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for p in [f.clone(), old.join("TorporSim.lua")] { fs::File::options().write(true).open(p).unwrap().set_modified(when).unwrap(); }
+    let mut st = torporsync::trail::TrailState::load(&d);
+    torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.1 == "/api/sync/trail").count(), 0);
+    assert_eq!(log.iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 1);
+}
+
+// release review 4.19 f4-1: a withdrawal forgets the farms once, even when this install never tracked an upload (lost state.json,
+// reinstall, moved WoW folder, another install); marked per src, cleared by a new Yes; 403 marks it done, other errors retry
+#[test]
+fn farms_withdrawal_forgets_once_even_without_local_state() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static CODE: AtomicU16 = AtomicU16::new(500);
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/farms") => (200, json(r#"{"stored":1,"rejected":0}"#)),
+        ("DELETE", u) if u.starts_with("/api/sync/farms?src=") => (CODE.load(Ordering::SeqCst), json(r#"{"forgotten":1}"#)),
+        _ => (404, json("")),
+    });
+    let yes = r#"TorporSimDB = { ["comms"] = { ["consent"] = { ["farms"] = true } }, ["farmLoot"] = { ["Defias Thug"] = { ["k"] = 20, ["c"] = 400, ["i"] = { [2589] = 7 } } } }"#;
+    let no = yes.replace("= true }", "= false }");
+    let (t, d, f) = trail_setup(&no);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let deletes = || m.log.lock().unwrap().iter().filter(|r| r.0 == "DELETE").count();
+    torporsync::farms::post_farms(&api, &d, t.path()); // 500: not done
+    assert_eq!(deletes(), 1, "forgotten although this install never uploaded");
+    CODE.store(200, Ordering::SeqCst);
+    torporsync::farms::post_farms(&api, &d, t.path());
+    torporsync::farms::post_farms(&api, &d, t.path());
+    assert_eq!(deletes(), 2, "retried after the error, then done");
+    fs::write(&f, "TorporSimDB = { [\"farmLoot\"] = {").unwrap(); // mid-write
+    torporsync::farms::post_farms(&api, &d, t.path());
+    fs::write(&f, yes).unwrap();
+    torporsync::farms::post_farms(&api, &d, t.path());
+    fs::write(&f, &no).unwrap();
+    torporsync::farms::post_farms(&api, &d, t.path());
+    torporsync::farms::post_farms(&api, &d, t.path());
+    assert_eq!(deletes(), 3, "a new Yes clears the mark: the next withdrawal forgets again, once");
+    // an addon without the consent key (TorporSim 4.17/4.18) and a 403: one forget, marked, never again
+    CODE.store(403, Ordering::SeqCst);
+    let (t2, d2, _) = trail_setup(&yes.replace(r#"["comms"] = { ["consent"] = { ["farms"] = true } }, "#, ""));
+    for _ in 0..3 { torporsync::farms::post_farms(&api, &d2, t2.path()); }
+    assert_eq!(deletes(), 4);
+}
+
+// release review 4.19 f4-2: the prices and ladder forgets go once per withdrawal, whether or not this install kept price marks
+#[test]
+fn prices_withdrawal_forgets_once_even_without_local_state() {
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("DELETE", "/api/sync/prices") | ("DELETE", "/api/sync/ah-ladder") => (200, json(r#"{"forgotten":0}"#)),
+        _ => (200, json(r#"{"stored":{}}"#)),
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let b36 = |mut n: u64| { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o };
+    let yes = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvP-Horde"] = {{ [1] = {{ ["r"] = "{},2s,32,5,0;" }} }} }} }} }}"#, b36(now - 60));
+    let no = yes.replace("[\"prices\"] = true }", "[\"prices\"] = false }");
+    let (t, d, f) = trail_setup(&no);
+    // extra round: a real install also has per-character files (TorporSimCharDB, no TorporSimDB); they never block a forget
+    let pc = t.path().join("WTF/Account/A/Realm/Char/SavedVariables");
+    fs::create_dir_all(&pc).unwrap();
+    fs::write(pc.join("TorporSim.lua"), "TorporSimCharDB = { }\n").unwrap();
+    let api = Api::new(&m.base, Some("tok".into()));
+    let deletes = || m.log.lock().unwrap().iter().filter(|r| r.0 == "DELETE").map(|r| r.1.clone()).collect::<Vec<_>>();
+    torporsync::prices::post_prices(&api, &d, t.path());
+    torporsync::prices::post_prices(&api, &d, t.path());
+    assert_eq!(deletes(), ["/api/sync/ah-ladder", "/api/sync/prices"], "forgotten once although this install kept no marks");
+    fs::write(&f, &yes).unwrap();
+    torporsync::prices::post_prices(&api, &d, t.path());
+    fs::write(&f, &no).unwrap();
+    torporsync::prices::post_prices(&api, &d, t.path());
+    torporsync::prices::post_prices(&api, &d, t.path());
+    assert_eq!(deletes().len(), 4, "a new Yes clears the mark: the next withdrawal forgets again, once");
+    // an addon without the consent key (4.17/4.18, a trial account) never asked: no forget (the server's forget is user-wide)
+    let (t2, d2, _) = trail_setup(&yes.replace(r#"["consent"] = { ["prices"] = true }, "#, ""));
+    for _ in 0..3 { torporsync::prices::post_prices(&api, &d2, t2.path()); }
+    assert_eq!(deletes().len(), 4, "never asked is not a withdrawal");
+    // round 2: a second account that says no does not wipe the prices a consenting account shares (the forget is user-wide)
+    let (t3, d3, _) = trail_setup(&yes);
+    let b = t3.path().join("WTF/Account/B/SavedVariables");
+    fs::create_dir_all(&b).unwrap();
+    fs::write(b.join("TorporSim.lua"), &no).unwrap();
+    for _ in 0..2 { torporsync::prices::post_prices(&api, &d3, t3.path()); }
+    assert_eq!(deletes().len(), 4, "another account's Yes in this pass: no user-wide forget");
+    // round 3: a file half-written by WoW might be that yes: no forget this pass either
+    fs::write(t3.path().join("WTF/Account/A/SavedVariables/TorporSim.lua"), "TorporSimDB = { [\"comms\"] = {").unwrap();
+    torporsync::prices::post_prices(&api, &d3, t3.path());
+    assert_eq!(deletes().len(), 4, "an unparsed file in this pass: no user-wide forget");
+    // ... but one that has stayed unparsed for long (cut short by a crash) does not block forgets for ever
+    let a = t3.path().join("WTF/Account/A/SavedVariables/TorporSim.lua");
+    fs::File::options().write(true).open(&a).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+    torporsync::prices::post_prices(&api, &d3, t3.path());
+    assert_eq!(deletes().len(), 6, "a stale unparsed file: the No is honoured");
+    // a Yes under the old guildmates-only text keeps nothing on the server: it does not block another account's No
+    let (t4, d4, _) = trail_setup(&yes.replace("[\"prices\"] = 2", "[\"prices\"] = 1"));
+    let b4 = t4.path().join("WTF/Account/B/SavedVariables");
+    fs::create_dir_all(&b4).unwrap();
+    fs::write(b4.join("TorporSim.lua"), &no).unwrap();
+    torporsync::prices::post_prices(&api, &d4, t4.path());
+    assert_eq!(deletes().len(), 8, "an old-text Yes does not block a real No");
+}
+
+// release review 4.19 f4-3: a 404 on the trail forget (server without the route) is not asked again this session; a 429 is retried
+// next pass but logged once a session
+#[test]
+fn trail_forget_404_waits_for_a_restart_and_429_is_logged_once() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static CODE: AtomicU16 = AtomicU16::new(404);
+    let m = mock(|r| if r.1 == "/api/sync/trail/forget" { (CODE.load(Ordering::SeqCst), json("{}")) } else { (200, json(r#"{"stored":1}"#)) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let never = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let (t, d, _f) = trail_setup(&never);
+    let forgets = || m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count();
+    let mut st = torporsync::trail::TrailState::load(&d);
+    for _ in 0..3 { torporsync::trail::post_trail(&api, &d, t.path(), &mut st); }
+    assert_eq!(forgets(), 1, "404: not asked again this session");
+    CODE.store(429, Ordering::SeqCst);
+    let mut st = torporsync::trail::TrailState::load(&d); // restart: asked again
+    for _ in 0..3 { torporsync::trail::post_trail(&api, &d, t.path(), &mut st); }
+    assert_eq!(forgets(), 4, "429: retried every pass");
+    let log = fs::read_to_string(d.data.join("torporsync.log")).unwrap();
+    assert_eq!(log.lines().filter(|l| l.contains("HTTP 429")).count(), 1, "429 logged once a session: {log}");
+}

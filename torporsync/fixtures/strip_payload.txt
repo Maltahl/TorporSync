@@ -1,0 +1,1 @@
+sess1234|q0001|{"q":"where do I get linen cloth, Björn? || \"now\"","zone":"Redridge Mountains","x":30.1,"y":44.6,"level":60,"quests":["Murloc Poachers: Murloc Raider slain: 3/8","Encroaching Gnolls: ready to turn in"],"ib":1}

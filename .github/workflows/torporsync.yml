@@ -1,0 +1,60 @@
+name: torporsync
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths: ["torporsync/**", ".github/workflows/torporsync.yml"]
+  pull_request:
+    paths: ["torporsync/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+defaults:
+  run:
+    working-directory: torporsync
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: torporsync-linux-x86_64 }
+          - { os: windows-latest, asset: torporsync-windows-x86_64.exe }
+          - { os: macos-latest, asset: torporsync-macos-universal }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux deps (Secret Service keychain)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - name: Mac targets (universal binary)
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: torporsync }
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Build
+        run: |
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo build --release --target aarch64-apple-darwin
+            cargo build --release --target x86_64-apple-darwin
+            lipo -create -output "dist/${{ matrix.asset }}" target/aarch64-apple-darwin/release/torporsync target/x86_64-apple-darwin/release/torporsync
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            cargo build --release && cp target/release/torporsync.exe "dist/${{ matrix.asset }}"
+          else
+            cargo build --release && cp target/release/torporsync "dist/${{ matrix.asset }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: torporsync/dist/${{ matrix.asset }}
+      - name: Attach to the release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: torporsync/dist/${{ matrix.asset }}
