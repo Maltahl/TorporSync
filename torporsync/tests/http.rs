@@ -174,6 +174,48 @@ fn guild_zip_installed_only_when_the_build_changes() {
     assert!(down::sync_guild(&api, &d, &ad, &FAST).unwrap());
 }
 
+// 4.20 hotfix: the guild zip carries three addons (build-guild-addon.mjs); 0.3.0/0.4.0 nested TorporSim + TorporSim_Data inside TorporSim_Guild
+#[test]
+fn guild_zip_installs_each_addon_folder_and_heals_the_old_nesting() {
+    let zip = make_zip(&[
+        ("TorporSim/", ""),
+        ("TorporSim/TorporSim.toc", "## Version: 4.20.0"),
+        ("TorporSim/Voice/slot01.ogg", "OggS"),
+        ("TorporSim_Data/TorporSim_Data.toc", "d"),
+        ("TorporSim_Guild/TorporSim_Guild.toc", "g"),
+        ("TorporSim_Guild/Data.lua", "x"),
+    ]);
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/addon/guild/version" => (200, json(r#"{"build":"2026-12-11"}"#)),
+        "/api/addon/guild.zip" => (200, zip.clone()),
+        _ => (404, vec![]),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let ad = t.path().join("AddOns");
+    // what 0.4.0 left behind for this very build: the main addon still 4.19, 4.20 nested where WoW never loads it
+    fs::create_dir_all(ad.join("TorporSim")).unwrap();
+    fs::write(ad.join("TorporSim/TorporSim.toc"), "## Version: 4.19.0").unwrap();
+    fs::create_dir_all(ad.join("TorporSim_Guild/TorporSim")).unwrap();
+    fs::create_dir_all(ad.join("TorporSim_Guild/TorporSim_Data")).unwrap();
+    fs::write(ad.join("TorporSim_Guild/TorporSim_Guild.toc"), "g").unwrap();
+    let mut cfg = d.load();
+    cfg.guild_build = Some("2026-12-11".into());
+    d.save(&cfg).unwrap();
+    let api = Api::new(&m.base, Some("t".into()));
+    assert!(down::sync_guild(&api, &d, &ad, &FAST).unwrap(), "same build, but nested: installed again");
+    assert_eq!(fs::read_to_string(ad.join("TorporSim/TorporSim.toc")).unwrap(), "## Version: 4.20.0");
+    assert!(ad.join("TorporSim/Voice/slot01.ogg").is_file());
+    assert!(ad.join("TorporSim_Data/TorporSim_Data.toc").is_file());
+    assert!(ad.join("TorporSim_Guild/Data.lua").is_file() && ad.join("TorporSim_Guild/Sync.lua").is_file());
+    for n in ["TorporSim", "TorporSim_Data"] {
+        assert!(!ad.join("TorporSim_Guild").join(n).exists(), "{n} still nested");
+        assert!(!ad.join("TorporSim_Guild.bak").join(n).exists(), "{n} still nested in the backup");
+    }
+    assert!(!fs::read_dir(&ad).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".new")), "no staging left");
+    assert!(!down::sync_guild(&api, &d, &ad, &FAST).unwrap(), "healed: no reinstall");
+}
+
 #[test]
 fn ask_relay_and_answers_land_in_inbox_slots() {
     let m = mock(|r| match r.1.split('?').next().unwrap() {
