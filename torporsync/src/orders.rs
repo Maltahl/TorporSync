@@ -6,6 +6,12 @@
 //!   `[oid] = { kind = "cancel", char, t, orderId = n }` (the requester cancels the order)
 //!   `[oid] = { kind = "selfbuy", char, t, orderId = n, itemId = n, on = false? }` (Buy on AH myself; on = false gives the line back)
 //!   an order may carry `kit` + `tier` (a consumable kit): its lines may then leave `price` out (the server takes the market cap)
+//!   4.21 P1.4 Crafting Commission Orders and Materials Barter Deals:
+//!   `[oid] = { kind = "craft", char, t, sub? = "craft" | "enchant" | "gather", itemId? = n, enchant? = { name, spellId? = n }, qty? = n, note?, tip? = n }`
+//!   `[oid] = { kind = "craftstatus", char, t, orderId = n, status = "taken" | "crafted" | "delivered" | "open" }`
+//!   `[oid] = { kind = "mat", char, t, itemId = n, qty = n, copperEach? = n, give? = { { itemId = n, qty = n }, ... }, preferred?, note? }`
+//!   `[oid] = { kind = "mataccept" | "matdone" | "matcancel", char, t, orderId = n }`
+//!   `[oid] = { kind = "matcounter", char, t, orderId = n, copperEach? = n, give? = {...}, preferred?, note? }` (a counter needs gold or items)
 //! The server answers `{acked: [oid], rejected: [{id, reason}]}`; both go into Sync.lua `acked` as `o.<oid>` and `x.<oid>.<reason>`, so the addon
 //! can show "uploaded" or "refused: <reason>" (Relay ignores ids that are not `<kid>.<bid>` of its inbox). An item in neither list (the hourly limit)
 //! is sent again with the next upload.
@@ -24,6 +30,18 @@ fn int(v: Option<&lua::Lv>, lo: f64, hi: f64) -> Option<i64> {
 }
 fn name(v: Option<&lua::Lv>) -> Option<&str> {
     v?.str().filter(|s| (1..=48).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control() || c == '|'))
+}
+fn note(v: Option<&lua::Lv>) -> Option<String> {
+    let s = v?.str()?;
+    (!s.is_empty() && s.chars().count() <= 200 && !s.chars().any(|c| c.is_control() || c == '|')).then(|| s.to_string())
+}
+fn gives(v: Option<&lua::Lv>) -> Option<Vec<Value>> {
+    let lua::Lv::Table(ls) = v? else { return None };
+    let mut out = vec![];
+    for (_, l) in ls.iter().take(6) {
+        out.push(json!({ "itemId": int(l.get("itemId"), 1.0, 1e7)?, "qty": int(l.get("qty"), 1.0, 1000.0)? }));
+    }
+    (out.len() <= 5).then_some(out)
 }
 
 /// One outbox entry -> the JSON item the server takes, or None when it is malformed (the server checks everything again).
@@ -76,6 +94,55 @@ fn item(oid: &str, e: &lua::Lv) -> Option<Value> {
             Some(json!({ "oid": oid, "kind": "status", "orderId": int(e.get("orderId"), 1.0, 1e12)?, "claimId": int(e.get("claimId"), 1.0, 1e12)?, "status": st }))
         }
         "cancel" => Some(json!({ "oid": oid, "kind": "cancel", "orderId": int(e.get("orderId"), 1.0, 1e12)? })),
+        // 4.21 P1.4 Crafting Commission Orders and Materials Barter Deals: a craft (sub craft | enchant | gather, qty defaults to 1),
+        // its status changes (taken | crafted | delivered | open), material offers (mat) and the partner's accept / done / cancel / counter
+        "craft" => {
+            let sub = match e.get("sub") {
+                None => "craft",
+                Some(s) => s.str().filter(|s| ["craft", "enchant", "gather"].contains(s))?,
+            };
+            let qty = int(e.get("qty"), 1.0, 1000.0).unwrap_or(1);
+            let mut j = json!({ "oid": oid, "kind": "craft", "character": ch, "sub": sub, "qty": qty });
+            if sub == "enchant" {
+                let en = e.get("enchant")?;
+                if !matches!(en, lua::Lv::Table(_)) { return None; }
+                let ename = en.get("name")?.str().filter(|s| (2..=80).contains(&s.chars().count())
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || " '+:,.()-".contains(c)))?;
+                let mut e2 = json!({ "name": ename });
+                if let Some(sp) = en.get("spellId") { e2["spellId"] = json!(int(Some(sp), 1.0, 1e7)?); }
+                j["enchant"] = e2;
+            } else {
+                j["itemId"] = json!(int(e.get("itemId"), 1.0, 1e7)?);
+            }
+            if let Some(n) = note(e.get("note")) { j["note"] = json!(n); }
+            if let Some(t) = e.get("tip") { j["tip"] = json!(int(Some(t), 0.0, 1e8)?); }
+            Some(j)
+        }
+        "craftstatus" => {
+            let st = e.get("status")?.str().filter(|s| ["taken", "crafted", "delivered", "open"].contains(s))?;
+            Some(json!({ "oid": oid, "kind": "craftstatus", "orderId": int(e.get("orderId"), 1.0, 1e12)?, "status": st }))
+        }
+        "mat" => {
+            let mut j = json!({ "oid": oid, "kind": "mat", "character": ch, "itemId": int(e.get("itemId"), 1.0, 1e7)?, "qty": int(e.get("qty"), 1.0, 1000.0)? });
+            if let Some(p) = e.get("copperEach") { j["copperEach"] = json!(int(Some(p), 0.0, 1e9)?); }
+            if let Some(g) = gives(e.get("give")) { j["give"] = json!(g); }
+            if let Some(p) = e.get("preferred") { j["preferred"] = json!(name(Some(p))?); }
+            if let Some(n) = note(e.get("note")) { j["note"] = json!(n); }
+            Some(j)
+        }
+        "mataccept" | "matdone" | "matcancel" => {
+            Some(json!({ "oid": oid, "kind": e.get("kind")?.str()?, "orderId": int(e.get("orderId"), 1.0, 1e12)? }))
+        }
+        // a counter-offer needs gold or items (the server checks too); preferred/note ride along
+        "matcounter" => {
+            let mut j = json!({ "oid": oid, "kind": "matcounter", "orderId": int(e.get("orderId"), 1.0, 1e12)? });
+            let mut offer = false;
+            if let Some(p) = e.get("copperEach") { j["copperEach"] = json!(int(Some(p), 0.0, 1e9)?); offer = true; }
+            if let Some(g) = gives(e.get("give")) && !g.is_empty() { j["give"] = json!(g); offer = true; }
+            if let Some(p) = e.get("preferred") { j["preferred"] = json!(name(Some(p))?); }
+            if let Some(n) = note(e.get("note")) { j["note"] = json!(n); }
+            offer.then_some(j)
+        }
         _ => None,
     }
 }
@@ -200,6 +267,38 @@ mod tests {
             json!({ "oid": "kit00001", "kind": "order", "character": "Mem Ber", "kit": "healer", "tier": "bis", "lines": [{ "itemId": 13444, "qty": 5 }] }),
             json!({ "oid": "self0001", "kind": "selfbuy", "orderId": 42, "itemId": 13446, "on": true }),
             json!({ "oid": "self0002", "kind": "selfbuy", "orderId": 42, "itemId": 13446, "on": false }),
+        ]);
+    }
+
+    #[test]
+    fn craft_commissions_and_materials_barter_go_up_checked() {
+        let sv = r#"TorporSimDB = { ["ordersOut"] = {
+            ["crt00001"] = { ["kind"] = "craft", ["char"] = "Mem Ber", ["t"] = 1, ["qty"] = 3, ["itemId"] = 13444, ["tip"] = 500 },
+            ["crt00002"] = { ["kind"] = "craft", ["char"] = "Mem Ber", ["t"] = 2, ["sub"] = "enchant", ["enchant"] = { ["name"] = "Enchant Weapon - Major Agility", ["spellId"] = 20022 } },
+            ["crt00003"] = { ["kind"] = "craft", ["char"] = "Mem Ber", ["t"] = 3, ["sub"] = "gather", ["itemId"] = 2449, ["note"] = "for the guild" },
+            ["crt00004"] = { ["kind"] = "craft", ["char"] = "Mem Ber", ["t"] = 4, ["sub"] = "bogus", ["itemId"] = 1 },
+            ["crt00005"] = { ["kind"] = "craft", ["char"] = "Mem Ber", ["t"] = 5 },
+            ["crst0001"] = { ["kind"] = "craftstatus", ["char"] = "Mem Ber", ["t"] = 6, ["orderId"] = 42, ["status"] = "crafted" },
+            ["crst0002"] = { ["kind"] = "craftstatus", ["char"] = "Mem Ber", ["t"] = 7, ["orderId"] = 42, ["status"] = "bogus" },
+            ["mat00001"] = { ["kind"] = "mat", ["char"] = "Mem Ber", ["t"] = 8, ["itemId"] = 2589, ["qty"] = 10, ["copperEach"] = 30, ["give"] = { { ["itemId"] = 2592, ["qty"] = 4 } }, ["preferred"] = "Offy", ["note"] = "hi" },
+            ["mat00002"] = { ["kind"] = "mat", ["char"] = "Mem Ber", ["t"] = 9, ["itemId"] = 2589, ["qty"] = 0 },
+            ["mata0001"] = { ["kind"] = "mataccept", ["char"] = "Offy", ["t"] = 10, ["orderId"] = 7 },
+            ["matd0001"] = { ["kind"] = "matdone", ["char"] = "Offy", ["t"] = 11, ["orderId"] = 7 },
+            ["matc0001"] = { ["kind"] = "matcancel", ["char"] = "Mem Ber", ["t"] = 12, ["orderId"] = 7 },
+            ["matr0001"] = { ["kind"] = "matcounter", ["char"] = "Offy", ["t"] = 13, ["orderId"] = 7, ["copperEach"] = 40, ["give"] = { { ["itemId"] = 4306, ["qty"] = 2 } } },
+            ["matr0002"] = { ["kind"] = "matcounter", ["char"] = "Offy", ["t"] = 14, ["orderId"] = 7 },
+        } }"#;
+        let got = outbox(&[sv.into()]);
+        assert_eq!(got, vec![
+            json!({ "oid": "crt00001", "kind": "craft", "character": "Mem Ber", "sub": "craft", "itemId": 13444, "qty": 3, "tip": 500 }),
+            json!({ "oid": "crt00002", "kind": "craft", "character": "Mem Ber", "sub": "enchant", "enchant": { "name": "Enchant Weapon - Major Agility", "spellId": 20022 }, "qty": 1 }),
+            json!({ "oid": "crt00003", "kind": "craft", "character": "Mem Ber", "sub": "gather", "itemId": 2449, "qty": 1, "note": "for the guild" }),
+            json!({ "oid": "crst0001", "kind": "craftstatus", "orderId": 42, "status": "crafted" }),
+            json!({ "oid": "mat00001", "kind": "mat", "character": "Mem Ber", "itemId": 2589, "qty": 10, "copperEach": 30, "give": [{ "itemId": 2592, "qty": 4 }], "preferred": "Offy", "note": "hi" }),
+            json!({ "oid": "mata0001", "kind": "mataccept", "orderId": 7 }),
+            json!({ "oid": "matd0001", "kind": "matdone", "orderId": 7 }),
+            json!({ "oid": "matc0001", "kind": "matcancel", "orderId": 7 }),
+            json!({ "oid": "matr0001", "kind": "matcounter", "orderId": 7, "copperEach": 40, "give": [{ "itemId": 4306, "qty": 2 }] }),
         ]);
     }
 
