@@ -46,7 +46,9 @@ fn write_sync(api: &Api, dirs: &Dirs, wow: &Path, acked: &[String], fresh: bool)
     let ups = if due { api.updates().map_err(|e| dirs.log(&format!("site updates: {e}"))).ok() } else { None };
     // the member's own Shopping / Plan-to-sell lists (mylists.rs), on the same schedule; a failed fetch keeps the file's
     let lists = if due { crate::mylists::fetch(api).map_err(|e| dirs.log(&format!("my lists: {e}"))).ok() } else { None };
-    inbox::write_sync_lists(&addons(wow), acked, ups.as_deref(), lists.as_deref())
+    // the member's playstyle + mount goal ticks (me.rs), same schedule; a failed fetch keeps the file's
+    let me = if due { crate::me::fetch(api).map_err(|e| dirs.log(&format!("playstyle / mount goal: {e}"))).ok() } else { None };
+    inbox::write_sync_lists(&addons(wow), acked, ups.as_deref(), lists.as_deref(), me.as_deref())
 }
 
 /// F336: a config backup each time TorporSync starts while the game is closed (unchanged files make no new copy).

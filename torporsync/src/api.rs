@@ -228,6 +228,24 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/me/lists"))?.take(1 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
+    /// The member's own record, strongest character first (me.rs) -> `{"role", "characters": [{"name", "realm", ..}]}`.
+    pub fn me(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/me"))?.take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// One character's mount goal ticks (me.rs) -> `{"level", "money", "goals": {..}}`.
+    pub fn mount_goal(&self, realm: &str, name: &str) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, &format!("/api/mount-goal/{realm}/{name}")))? .take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// The member's detected playstyle (me.rs) -> `{"style", "reason", "override", "signals"}`.
+    pub fn playstyle(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/playstyle"))?.take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
     /// The guild's wants (wants.rs) -> `{"at", "wants": {"<itemId>": [{"n", "g"?}]}}`.
     pub fn guild_wants(&self) -> Result<Value> {
         let mut out = vec![];

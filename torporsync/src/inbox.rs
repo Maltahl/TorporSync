@@ -80,10 +80,11 @@ pub fn write_sync(addons: &Path, new_acked: &[String]) -> Result<()> {
 }
 /// `updates`: Some = the freshly fetched signed payloads (already `api::update_ok`; re-checked here), None = keep what the file has.
 pub fn write_sync_with(addons: &Path, new_acked: &[String], updates: Option<&[String]>) -> Result<()> {
-    write_sync_lists(addons, new_acked, updates, None)
+    write_sync_lists(addons, new_acked, updates, None, None)
 }
 /// ... and `lists`: Some = the member's own lists just fetched (mylists::clean), None = keep the file's (when mylists::ok).
-pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[String]>, lists: Option<&str>) -> Result<()> {
+/// ... and `me`: Some = the member's playstyle + mount goal ticks just fetched (me::clean), None = keep the file's (when me::ok).
+pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[String]>, lists: Option<&str>, me: Option<&str>) -> Result<()> {
     let d = addons.join(crate::down::ADDON);
     if !d.is_dir() {
         return Ok(());
@@ -91,6 +92,7 @@ pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[S
     let mut acked: Vec<String> = vec![];
     let mut kept: Vec<String> = vec![];
     let mut kept_lists: Option<String> = None;
+    let mut kept_me: Option<String> = None;
     if let Ok(t) = fs::read_to_string(d.join("Sync.lua"))
         && let Ok(v) = crate::lua::parse_file(&t)
     {
@@ -101,8 +103,10 @@ pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[S
         acked = strs("acked");
         kept = strs("updates");
         kept_lists = v.first().and_then(|(_, v)| v.get("lists")).and_then(|x| x.str()).filter(|s| crate::mylists::ok(s)).map(String::from);
+        kept_me = v.first().and_then(|(_, v)| v.get("me")).and_then(|x| x.str()).filter(|s| crate::me::ok(s)).map(String::from);
     }
     let lists = lists.filter(|s| crate::mylists::ok(s)).map(String::from).or(kept_lists);
+    let me = me.filter(|s| crate::me::ok(s)).map(String::from).or(kept_me);
     let ups: Vec<String> = match updates {
         Some(u) => u.iter().filter(|p| crate::api::update_ok(p)).take(crate::api::MAX_UPDATES).cloned().collect(),
         None => kept.into_iter().filter(|p| crate::api::update_ok(p)).collect(),
@@ -117,7 +121,8 @@ pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[S
     let list: Vec<String> = acked.iter().map(|a| lua_str(a)).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let lists = lists.map(|l| format!(", lists = {}", lua_str(&l))).unwrap_or_default();
-    fsx::write_atomic(&d.join("Sync.lua"), format!("TorporSimSync = {{ syncer = true, ts = {now}, acked = {{ {} }}, updates = {{ {} }}{lists} }}\n", list.join(", "), ups.iter().map(|u| lua_str(u)).collect::<Vec<_>>().join(", ")).as_bytes())
+    let me = me.map(|m| format!(", me = {}", lua_str(&m))).unwrap_or_default();
+    fsx::write_atomic(&d.join("Sync.lua"), format!("TorporSimSync = {{ syncer = true, ts = {now}, acked = {{ {} }}, updates = {{ {} }}{lists}{me} }}\n", list.join(", "), ups.iter().map(|u| lua_str(u)).collect::<Vec<_>>().join(", ")).as_bytes())
 }
 
 /// A new game session: forget used inbox slots and blank their files, so a stale answer can never be loaded.
@@ -440,6 +445,25 @@ mod tests {
         assert_eq!(v[0].1.get("syncer"), Some(&crate::lua::Lv::Bool(true)));
         assert!(v[0].1.get("ts").unwrap().num().unwrap() > 1.7e9);
         assert!(s.contains("acked = { \"abcd1234\", \"zz99\" }"));
+    }
+    #[test]
+    fn sync_me_written_kept_and_dropped_when_hand_edited() {
+        let t = tempfile::tempdir().unwrap();
+        let g = t.path().join("TorporSim_Guild");
+        fs::create_dir(&g).unwrap();
+        let m = crate::me::clean(&serde_json::json!({ "at": 1_800_000_000, "style": "hardcore", "reason": "x", "level": 60,
+            "goals": { "mount": { "have": true }, "epic": { "have": false } } })).unwrap();
+        write_sync_lists(t.path(), &[], None, None, Some(&m)).unwrap();
+        write_sync(t.path(), &[]).unwrap(); // a rewrite without a fresh me keeps the file's
+        let s = fs::read_to_string(g.join("Sync.lua")).unwrap();
+        let v = crate::lua::parse_file(&s).unwrap();
+        assert_eq!(v[0].1.get("me").and_then(|x| x.str()), Some(m.as_str()), "{s}");
+        // a hand-edited me string that is not ours is dropped on the next rewrite
+        let evil = m.replace("\"style\"", "\"evil\":true,\"style\"").replace('"', "\\\"");
+        fs::write(g.join("Sync.lua"), format!("TorporSimSync = {{ syncer = true, ts = 1, acked = {{}}, updates = {{}}, me = \"{evil}\" }}")).unwrap();
+        write_sync(t.path(), &[]).unwrap();
+        let v2 = crate::lua::parse_file(&fs::read_to_string(g.join("Sync.lua")).unwrap()).unwrap();
+        assert!(v2[0].1.get("me").is_none(), "a hand-edited me string is dropped");
     }
     #[test]
     fn sync_updates_written_kept_and_filtered() {

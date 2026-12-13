@@ -12,6 +12,7 @@ pub mod itemscan;
 pub mod journey;
 pub mod lfg;
 pub mod lua;
+pub mod me;
 pub mod mylists;
 pub mod orders;
 pub mod positions;

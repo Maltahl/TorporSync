@@ -95,7 +95,7 @@ mod tests {
         let g = t.path().join("TorporSim_Guild");
         std::fs::create_dir(&g).unwrap();
         let s = clean(&json!({ "now": 1_800_000_000, "shop": [{ "id": 1, "qty": 2, "note": "quote \" and \\ end", "updated": 1_800_000_000 }], "sell": [] })).unwrap();
-        crate::inbox::write_sync_lists(t.path(), &[], None, Some(&s)).unwrap();
+        crate::inbox::write_sync_lists(t.path(), &[], None, Some(&s), None).unwrap();
         crate::inbox::write_sync(t.path(), &["k1.b1".into()]).unwrap(); // a rewrite without lists keeps them
         let text = std::fs::read_to_string(g.join("Sync.lua")).unwrap();
         let v = crate::lua::parse_file(&text).unwrap();
