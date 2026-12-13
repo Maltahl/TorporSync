@@ -10,4 +10,15 @@ TorporSimPriceMaster = { v = 1, at = 1797000000, realm = "pvp", ah = {
 ["Neutral"] = {
 [13446]="3c,3k,2,3k,3k",
 },
+}, hist = { ["Alliance"] = { days = {
+[13446]="2p,2q,2r,4;",
+},
+ points = {
+[13446]="3k,2s,3c,2;",
+},
+},
+ ["Neutral"] = { days = {
+[13446]="3c,3k,2,3k;",
+},
+},
 } } }

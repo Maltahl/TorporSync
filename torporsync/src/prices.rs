@@ -282,7 +282,31 @@ pub fn master_lua(v: &Value) -> Result<String> {
             }
             s.push_str("},\n");
         }
-        s.push_str("} }");
+        // the thinned daily series + the last 14 days of points with qty (bnet-ah.js bnetHistory, owner 4.21 P2B.2c): the same base-36
+        // rows, days "day,min,med,qty;" and points "at,min,med,qty;", Alliance and Blackwater (Neutral) only
+        if let Some(hist) = b["hist"].as_object() {
+            s.push_str("}, hist = {");
+            for ah in ["Alliance", "Neutral"] {
+                let Some(h) = hist.get(ah).and_then(|v| v.as_object()) else { continue };
+                s.push_str(&format!(" [\"{ah}\"] = {{"));
+                for part in ["days", "points"] {
+                    if let Some(map) = h.get(part).and_then(|v| v.as_object()) {
+                        s.push_str(&format!(" {part} = {{\n"));
+                        for (id, d) in map {
+                            let Some(d) = d.as_str() else { continue };
+                            if id.is_empty() || id.len() > 8 || !id.bytes().all(|c| c.is_ascii_digit()) { continue }
+                            if d.len() > 96 || !d.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b',' || c == b';') { continue }
+                            s.push_str(&format!("[{id}]=\"{d}\",\n"));
+                        }
+                        s.push_str("},\n");
+                    }
+                }
+                s.push_str("},\n");
+            }
+            s.push_str("} }");
+        } else {
+            s.push_str("} }");
+        }
     }
     s.push_str(" }\n");
     if s.len() > MAX_BYTES { bail!("price master is {} bytes, over the {} cap", s.len(), MAX_BYTES) }
@@ -404,6 +428,12 @@ mod tests {
         assert!(!s.contains("Horde") && !s.contains("os.exit"));
         let p = lua::parse_file(&s).unwrap();
         assert_eq!(p[0].1.get("bnet").unwrap().get("realm").unwrap().str(), Some("pvp"));
+        // owner 4.21 P2B.2c: the thinned history streams for both houses, bad keys and values dropped
+        let hist = p[0].1.get("bnet").unwrap().get("hist").unwrap();
+        let lua::Lv::Table(t) = hist else { panic!("hist") };
+        assert_eq!(t.len(), 2, "Alliance and Neutral only: {s}");
+        let lua::Lv::Table(d) = hist.get("Alliance").unwrap().get("days").unwrap() else { panic!() };
+        assert_eq!(d.len(), 1, "the x\"]] key and the os.exit value are dropped: {s}");
         let mut none = v.clone();
         none["bnet"] = Value::Null;
         assert!(master_lua(&none).unwrap().ends_with("},\n} }\n"), "no feed: the file as before");
