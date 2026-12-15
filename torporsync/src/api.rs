@@ -196,7 +196,8 @@ impl Api {
     pub fn orders(&self, items: &[Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/orders").json(&json!({ "items": items })))?.json()?)
     }
-    /// One softres.it raid code's reserves (softres.rs) -> `{"stored":N}`; a 4xx means the caller drops the entry, 429/5xx keeps it queued.
+    /// One softres.it raid code's reserves (softres.rs) -> `{"stored":N,"rejected":M}`; stored 0 means the entry stays queued, a 4xx
+    /// means the caller drops the entry, 429/5xx keeps it queued.
     pub fn softres(&self, code: &str, at: u64, reserves: &[Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/softres").json(&json!({ "code": code, "at": at, "reserves": reserves })))?.json()?)
     }

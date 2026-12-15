@@ -3,6 +3,8 @@
 //! At most MAX_CODES codes a run, oldest `at` first. The remaining queue is written back into the SavedVariables file (the section replaced
 //! in place, or appended when the file has none). A code whose fetch fails, or whose upload gets 429/5xx/network trouble, stays queued;
 //! a 4xx (the server refuses it for good) is dropped. Malformed entries (bad code, missing `at`) are skipped and the write-back drops them.
+//! Reserves are validated client-side exactly like the guild server validates them, so a validation failure is logged and dropped here
+//! instead of surfacing as a 400; a code with no usable reserves stays queued for a later raid.
 use crate::{api::{Api, Retryable}, config::Dirs, fsx, inbox::lua_str, lua, up};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -14,6 +16,8 @@ const MAX_RESERVES: usize = 60; // the upload's total cap
 const MAX_ITEMS: usize = 8; // items per reserve
 const MAX_NAME: usize = 64;
 const MAX_NOTE: usize = 80;
+const MAX_ITEM: i64 = 10_000_000; // the server's item id bound: 1..=MAX_ITEM
+const MAX_BODY: usize = 14_000; // the serialized reserves stay within this (the server's body limit is 16 KB and a 413 is not retryable)
 
 /// One valid `srQueue` entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,29 +57,62 @@ pub fn select(all: &[Queued]) -> Vec<usize> {
     v.into_iter().map(|(_, i)| i).take(MAX_CODES).collect()
 }
 
-/// The softres.it JSON -> the upload's `reserves`: hidden rows and rows without items go, names are trimmed and capped, at most
-/// MAX_ITEMS positive integers each, notes capped at MAX_NOTE chars, at most MAX_RESERVES rows in total.
-pub fn reserves_of(v: &Value) -> Vec<Value> {
+/// The name the server accepts: trimmed, 2..=MAX_NAME code points, letters, numbers and the literal set `' ,.:()-`
+/// (the server's `/^[\p{L}\p{N}' ,.:()-]{2,64}$/u`; is_alphabetic/is_numeric are the std stand-ins for \p{L}/\p{N}).
+fn name_ok(s: &str) -> bool {
+    let t = s.trim();
+    (2..=MAX_NAME).contains(&t.chars().count())
+        && t.chars().all(|c| c.is_alphabetic() || c.is_numeric() || matches!(c, '\'' | ' ' | ',' | '.' | ':' | '(' | ')' | '-'))
+}
+
+/// The softres.it JSON -> the upload's `reserves`, plus how many visible rows failed the server's validation (hidden rows are
+/// skipped, not counted). Validated client-side exactly like the guild server so nothing is dropped silently there: names are
+/// trimmed and must pass name_ok; item ids must be distinct integers within 1..=MAX_ITEM, at most MAX_ITEMS; notes are capped at
+/// MAX_NOTE; at most MAX_RESERVES rows and at most MAX_BODY serialized bytes in total (the server's 16 KB body limit minus
+/// headroom: rows that would exceed it are left out of this upload). An empty result means the code has nothing to upload yet.
+pub fn reserves_of(v: &Value) -> (Vec<Value>, usize) {
     let mut out = vec![];
+    let mut dropped = 0;
+    let mut bytes = 0;
     for r in v["reserves"].as_array().into_iter().flatten() {
         if out.len() == MAX_RESERVES {
-            break;
+            break; // the server's cap: the rest is simply not in this upload
         }
         if r["hidden"].as_bool().unwrap_or(false) {
             continue;
         }
-        let items: Vec<i64> = r["items"].as_array().into_iter().flatten().filter_map(|x| x.as_i64().filter(|n| *n > 0)).take(MAX_ITEMS).collect();
-        if items.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<i64> = r["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_i64().filter(|n| (1..=MAX_ITEM).contains(n)))
+            .filter(|n| seen.insert(*n))
+            .take(MAX_ITEMS)
+            .collect();
+        let name = r["name"].as_str().unwrap_or_default();
+        if !name_ok(name) || items.is_empty() {
+            dropped += 1;
             continue;
         }
-        let Some(n) = r["name"].as_str().map(|s| s.trim().chars().take(MAX_NAME).collect::<String>()).filter(|n| !n.is_empty()) else { continue };
-        let mut j = json!({ "n": n, "i": items });
+        let mut j = json!({ "n": name.trim(), "i": items });
         if let Some(note) = r["note"].as_str() {
             j["note"] = json!(note.chars().take(MAX_NOTE).collect::<String>());
         }
+        let len = serde_json::to_string(&j).map(|s| s.len()).unwrap_or(0);
+        if !out.is_empty() && bytes + len > MAX_BODY {
+            break; // the body limit: one more row and the server answers 413, which is not retryable
+        }
+        bytes += len + 1; // +1: the comma between rows
         out.push(j);
     }
-    out
+    (out, dropped)
+}
+
+/// How many reserves the guild server stored from an Ok() upload response (`{"stored":N,"rejected":M}`). 0, negative or missing:
+/// the server kept nothing, so the entry stays queued for the next run.
+fn upload_stored(v: &Value) -> i64 {
+    v.get("stored").and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(0)
 }
 
 fn now() -> u64 {
@@ -172,6 +209,10 @@ fn value_end(b: &[u8], mut j: usize) -> Option<usize> {
 /// The first `srQueue` assignment's value replaced by the queue as Lua source; the rest of the file is kept byte for byte.
 /// No `srQueue` in the text: `["srQueue"] = …` goes into the file's TorporSimDB table (after its opening brace); no TorporSimDB
 /// either: a `TorporSimDB = { … }` assignment is appended (the file's other globals stay).
+///
+/// Single-table assumption (accepted, review r1 nits 7/8): the byte scan can match `srQueue` inside a string value, and queued()
+/// reads every table's `srQueue` while this rewrites only the first assignment found. The addon writes exactly one TorporSimDB
+/// table per SavedVariables file, so in practice there is one queue and one assignment; no restructuring for this release.
 pub fn write_queue(text: &str, entries: &[Queued]) -> String {
     let lua = queue_lua(entries);
     let b = text.as_bytes();
@@ -231,17 +272,35 @@ pub fn post_file(api: &Api, dirs: &Dirs, path: &Path) {
     let mut upped = 0;
     for idx in select(&all) {
         let q = &all[idx];
-        let reserves = match fetch_raid(http(), &q.code) {
-            Ok(v) => reserves_of(&v),
+        let (reserves, _) = match fetch_raid(http(), &q.code) {
+            Ok(v) => {
+                let (r, d) = reserves_of(&v);
+                if d > 0 {
+                    dirs.log(&format!("softres {}: {} reserve row(s) failed validation", q.code, d));
+                }
+                (r, d)
+            }
             Err(e) => {
                 dirs.log(&format!("softres {}: {e}", q.code));
                 continue; // stays queued
             }
         };
+        if reserves.is_empty() {
+            dirs.log(&format!("softres {}: nothing to upload, kept for the next run", q.code));
+            continue; // the raid has no usable reserves yet: do not POST an empty batch the server would 400
+        }
         match api.softres(&q.code, now(), &reserves) {
-            Ok(_) => {
+            Ok(v) => {
+                let stored = upload_stored(&v);
+                if stored == 0 {
+                    dirs.log(&format!("softres {}: server stored nothing, kept for the next run", q.code));
+                    continue; // a 2xx that stored nothing is not a completion: retry next round
+                }
                 done[idx] = true;
                 upped += 1;
+                if let Some(rej) = v.get("rejected").and_then(Value::as_i64).filter(|n| *n > 0) {
+                    dirs.log(&format!("softres {}: stored {stored}, rejected {rej} (the rest of the code is done)", q.code));
+                }
             }
             // 429/5xx/network: keep for the next run. Any other 4xx: the server refuses it for good, drop it.
             Err(e) if e.downcast_ref::<Retryable>().is_some() => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
@@ -273,31 +332,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserves_map_with_hidden_empty_notes_and_caps() {
-        let long_name = "n".repeat(100);
+    fn reserves_validate_like_the_server_and_map() {
+        let long_name = "n".repeat(100); // over 64 code points -> fails the server's name rule, dropped
         let long_note = "x".repeat(100);
         let v = json!({ "reserves": [
             { "name": "  Bo Smith  ", "items": [1, 2], "note": "off spec", "hidden": false },
-            { "name": "Hidden Bo", "items": [3], "hidden": true },
-            { "name": "Empty Items", "items": [] },
-            { "name": "No Valid Items", "items": [0, -3] },
-            { "items": [1] },
-            { "name": "   ", "items": [1] },
-            { "name": "Item Cap", "items": [1, 0, 2.5, 3, 4, "5", 6, 7, 8, 9], "note": null },
+            { "name": "Ærø Bjerg-Nielsen", "items": [10_000_000], "note": null }, // unicode letters, apostrophes-free charset ok
+            { "name": "Hidden Bo", "items": [3], "hidden": true }, // skipped, not counted as dropped
+            { "name": "Bad$Name!", "items": [1] },                 // charset -> dropped
+            { "name": "B", "items": [1] },                         // one code point -> dropped
+            { "name": "No Valid Items", "items": [0, -3, 2.5, "5"] }, // no integer in 1..=MAX_ITEM -> dropped
+            { "name": "Bounds", "items": [0, 10_000_000, 10_000_001, 100_000_000] }, // bounds: only 10000000 stays
+            { "name": "Dupes", "items": [4, 4, 5, 5] },            // dedupe inside the reserve
+            { "name": "Item Cap", "items": [1, 2, 3, 4, 6, 7, 8, 9, 10, 11] }, // at most MAX_ITEMS
             { "name": long_name, "items": [1], "note": long_note },
         ] });
-        let got = reserves_of(&v);
-        assert_eq!(got.len(), 3);
-        assert_eq!(got[0], json!({ "n": "Bo Smith", "i": [1, 2], "note": "off spec" }));
-        assert_eq!(got[1], json!({ "n": "Item Cap", "i": [1, 3, 4, 6, 7, 8, 9] }), "only positive integers (2.5 and \"5\" are not), null note left out");
-        assert_eq!(got[2]["n"], long_name.chars().take(64).collect::<String>());
-        assert_eq!(got[2]["note"], long_note.chars().take(80).collect::<String>());
-        assert!(reserves_of(&json!({})).is_empty(), "no reserves key");
-        // the total cap
+        let (got, dropped) = reserves_of(&v);
+        assert_eq!(dropped, 4, "charset, too short, no valid ids and over-long name are dropped");
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0], json!({ "n": "Bo Smith", "i": [1, 2], "note": "off spec" }), "trimmed, note kept");
+        assert_eq!(got[1], json!({ "n": "Ærø Bjerg-Nielsen", "i": [10000000] }), "unicode letters pass, null note left out");
+        assert_eq!(got[2], json!({ "n": "Bounds", "i": [10000000] }), "ids outside 1..=10000000 are out");
+        assert_eq!(got[3], json!({ "n": "Dupes", "i": [4, 5] }), "duplicate ids collapse");
+        assert_eq!(got[4], json!({ "n": "Item Cap", "i": [1, 2, 3, 4, 6, 7, 8, 9] }), "at most 8 items");
+        assert_eq!(reserves_of(&json!({})), (vec![], 0), "no reserves key");
+    }
+
+    #[test]
+    fn reserves_empty_and_body_byte_cap() {
+        // everything fails validation: the batch is empty and the caller keeps the code queued
+        let v = json!({ "reserves": [
+            { "name": "Bad$!", "items": [1] },
+            { "name": "Nope", "items": [] },
+            { "name": "X", "items": [1] },
+        ] });
+        let (got, dropped) = reserves_of(&v);
+        assert!(got.is_empty());
+        assert_eq!(dropped, 3);
+        // the 16 KB body limit: CJK-heavy rows would pass 60 rows and 14 KB, so the payload stops at the cap
+        let cjk = "字".repeat(MAX_NOTE); // 240 bytes of note per row
+        let many = json!({ "reserves": (0..60).map(|i| json!({ "name": format!("Reserve {i:02}"), "items": [i + 1], "note": cjk })).collect::<Vec<_>>() });
+        let (got, dropped) = reserves_of(&many);
+        assert_eq!(dropped, 0);
+        assert!(got.len() < MAX_RESERVES, "the byte cap stops adding rows: {}", got.len());
+        let bytes: usize = got.iter().map(|r| serde_json::to_string(r).unwrap().len()).sum::<usize>() + got.len().saturating_sub(1);
+        assert!(bytes <= MAX_BODY, "serialized reserves are {bytes} bytes, cap {MAX_BODY}");
+        // the row cap with small rows
         let many = json!({ "reserves": (0..70).map(|i| json!({ "name": format!("P{i:02}"), "items": [i + 1] })).collect::<Vec<_>>() });
-        let got = reserves_of(&many);
+        let (got, dropped) = reserves_of(&many);
         assert_eq!(got.len(), MAX_RESERVES);
+        assert_eq!(dropped, 0);
         assert_eq!(got[0]["n"], "P00");
+    }
+
+    #[test]
+    fn upload_stored_decides_clear_or_keep() {
+        assert_eq!(upload_stored(&json!({ "stored": 3, "rejected": 1 })), 3);
+        assert_eq!(upload_stored(&json!({ "stored": 0 })), 0, "nothing stored: the entry stays queued");
+        assert_eq!(upload_stored(&json!({})), 0, "a response without stored is kept too");
     }
 
     #[test]
