@@ -19,6 +19,7 @@ pub mod positions;
 pub mod prices;
 pub mod run;
 pub mod runs;
+pub mod softres;
 pub mod strip;
 pub mod trail;
 pub mod up;

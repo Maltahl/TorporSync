@@ -203,6 +203,8 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
+        // the softres outbox (TorporSimDB.srQueue): it writes its own queue back into the SavedVariables files
+        crate::softres::post(api, dirs, wow);
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };
     for p in up::saved_variable_files(wow) {
