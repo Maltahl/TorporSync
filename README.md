@@ -1,7 +1,7 @@
 # TorporSync
 
 Desktop sync companion for the [TorporSim](https://github.com/Maltahl/TorporSim) WoW Forever addon and the guild site.
-TorporSync 0.4.0 goes with TorporSim 4.20.0: update both together.
+TorporSync 0.6.0 goes with TorporSim 4.23.0: update both together.
 
 ## Download
 Get the binary for your system from the latest [release](../../releases/latest):
