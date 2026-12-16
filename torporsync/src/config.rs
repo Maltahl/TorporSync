@@ -44,6 +44,10 @@ pub struct State {
     pub items_sent: std::collections::HashMap<String, u64>, // itemscan.rs: per SavedVariables path the `at` of the item scan that went up
     #[serde(default)]
     pub lfg_sent: std::collections::HashMap<String, u64>, // lfg.rs: per account SavedVariables path the hash of live LFG posts sent, "forgot|<src>" = forgotten
+    #[serde(default)]
+    pub sr_done: std::collections::HashMap<String, f64>, // softres.rs: code -> the `at` whose upload completed or was dropped for good; a queue entry with that `at` or older is never uploaded again (WoW overwrites the SavedVariables file on /reload, so the file cannot remember)
+    #[serde(default)]
+    pub sr_forgotten: std::collections::HashMap<String, f64>, // softres.rs: code ("*" = all own uploads) -> the `at` of the srForget entry ("/tsroll clear") whose DELETE went through
 }
 
 /// Read schedule of one question (from its strip): the addon reads slot `ib` at game time `ts` + reads[0] s, and so on.

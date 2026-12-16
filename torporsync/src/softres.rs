@@ -1,11 +1,16 @@
-//! Softres outbox: TorporSimDB.srQueue (the addon's queue of softres.it raid codes, a lua array of `{ code = "<8 alnum chars>", at = <unix seconds> }`)
-//! -> `GET https://softres.it/api/raid/<code>` (plain JSON, no auth) -> `POST /api/sync/softres` `{ code, at = <now>, reserves: [{ n, i, note? }] }`.
-//! At most MAX_CODES codes a run, oldest `at` first. The remaining queue is written back into the SavedVariables file (the section replaced
-//! in place, or appended when the file has none). A code whose fetch fails, or whose upload gets 429/5xx/network trouble, stays queued;
-//! a 4xx (the server refuses it for good) is dropped. Malformed entries (bad code, missing `at`) are skipped and the write-back drops them.
-//! Reserves are validated client-side exactly like the guild server validates them, so a validation failure is logged and dropped here
-//! instead of surfacing as a 400; a code with no usable reserves stays queued for a later raid.
-use crate::{api::{Api, Retryable}, config::Dirs, fsx, inbox::lua_str, lua, up};
+//! Softres outbox: TorporSimDB.srQueue (the addon's queue of softres.it raid codes, a lua array of `{ code = "<6-12 alnum chars>", at = <unix seconds> }`)
+//! -> `GET https://softres.it/api/raid/<code>` (plain JSON, no auth) -> `POST /api/sync/softres` `{ code, at = <now>, raid?, reserves: [{ n, i, note? }] }`.
+//! At most MAX_CODES codes a run, oldest `at` first. The SavedVariables files are only ever READ: WoW holds _G.TorporSimDB.srQueue in RAM
+//! and overwrites the file on every /reload or logout, so writing the queue back raced the game (an entry WoW restored was uploaded again
+//! forever, and a save landing mid-request lost data). What went up is remembered in TorporSync's state.json instead (`sr_done`: code -> the
+//! `at` completed or permanently dropped) and the ack ("sr.<code>") rides Sync.lua's `acked` list like the orders outbox (orders.rs):
+//! the addon prunes the queue from it in memory on PLAYER_LOGIN (Rolls.lua R.SRAckPrune). A code whose fetch fails, or whose upload gets
+//! 429/5xx/network trouble, stays queued; a 4xx (the server refuses it for good) is dropped. Malformed entries (bad code, missing `at`) are
+//! skipped. Reserves are validated client-side exactly like the guild server validates them, so a validation failure is logged and dropped
+//! here instead of surfacing as a 400; a code with no usable reserves stays queued for a later raid.
+//! `/tsroll clear` sets TorporSimDB.srForget (`{ code?, at }` entries): each one is a `DELETE /api/sync/softres[?code=]` forgetting the
+//! member's own server uploads, processed once per entry (state.json `sr_forgotten`).
+use crate::{api::{Api, Retryable}, config::{Dirs, State}, lua, up};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
@@ -28,7 +33,7 @@ pub struct Queued {
 
 fn entry(e: &lua::Lv) -> Option<Queued> {
     let code = e.get("code")?.str()?;
-    if code.len() != 8 || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+    if !(6..=12).contains(&code.len()) || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
     let at = e.get("at")?.num().filter(|n| n.is_finite() && *n >= 0.0)?;
@@ -36,7 +41,7 @@ fn entry(e: &lua::Lv) -> Option<Queued> {
 }
 
 /// Valid queue entries of one SavedVariables text, in file order. Malformed entries (bad code, missing `at`, not a table) are
-/// skipped: they can never go up, and the write-back drops them. A nil or absent `srQueue` gives an empty list.
+/// skipped: they can never go up. A nil or absent `srQueue` gives an empty list.
 pub fn queued(text: &str) -> Vec<Queued> {
     let mut out = vec![];
     for (_, v) in lua::parse_file(text).unwrap_or_default() {
@@ -53,6 +58,16 @@ pub fn queued(text: &str) -> Vec<Queued> {
 /// The run's `todo`: indices into `queued`'s output, oldest `at` first, at most MAX_CODES.
 pub fn select(all: &[Queued]) -> Vec<usize> {
     let mut v: Vec<(f64, usize)> = all.iter().enumerate().map(|(i, q)| (q.at, i)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|(_, i)| i).take(MAX_CODES).collect()
+}
+
+/// The run's `todo`: the entries state.json says are still to go (an entry whose `at` is <= the `sr_done` one for its code is
+/// completed or was dropped for good already), oldest `at` first, at most MAX_CODES.
+fn todo(st: &State, all: &[Queued]) -> Vec<usize> {
+    let mut v: Vec<(f64, usize)> = all.iter().enumerate()
+        .filter(|(_, q)| st.sr_done.get(&q.code).copied().unwrap_or(f64::NEG_INFINITY) < q.at)
+        .map(|(i, q)| (q.at, i)).collect();
     v.sort_by(|a, b| a.0.total_cmp(&b.0));
     v.into_iter().map(|(_, i)| i).take(MAX_CODES).collect()
 }
@@ -115,6 +130,16 @@ fn upload_stored(v: &Value) -> i64 {
     v.get("stored").and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(0)
 }
 
+/// The raid/instance name softres.it publishes for a code (its `raid`, else its `instance` field), cleaned exactly like the guild
+/// server's parseRaid (server/softres.js): at most 40 chars, control chars and | stripped, trimmed. None when the JSON carries no
+/// usable name. The addon scopes the shared list to the raid it is in with it (Rolls.lua R.SRShared).
+pub fn raid_of(v: &Value) -> Option<String> {
+    let s = v.get("raid").or_else(|| v.get("instance"))?.as_str()?;
+    let t: String = s.chars().take(40).filter(|c| *c != '|' && !c.is_control()).collect();
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -131,9 +156,9 @@ fn http() -> &'static reqwest::blocking::Client {
     })
 }
 
-/// The raid code's JSON. Anything but HTTP 200 with parseable JSON is an error: the caller keeps the entry queued.
-fn fetch_raid(http: &reqwest::blocking::Client, code: &str) -> Result<Value> {
-    let resp = http.get(format!("{SOFTRES}/api/raid/{code}")).send().map_err(|e| anyhow::anyhow!("network: {e}"))?;
+/// The raid code's JSON from the softres.it API. Anything but HTTP 200 with parseable JSON is an error: the caller keeps the entry queued.
+fn fetch_raid(http: &reqwest::blocking::Client, base: &str, code: &str) -> Result<Value> {
+    let resp = http.get(format!("{base}/api/raid/{code}")).send().map_err(|e| anyhow::anyhow!("network: {e}"))?;
     let s = resp.status().as_u16();
     if s != 200 {
         bail!("HTTP {s}");
@@ -149,182 +174,108 @@ fn num(n: f64) -> String {
     }
 }
 
-/// The queue as Lua source: `{ { ["code"] = "abcd1234", ["at"] = 1700000000 }, … }` (empty: `{}`).
-fn queue_lua(entries: &[Queued]) -> String {
-    let rows: Vec<String> = entries.iter().map(|q| format!("{{ [\"code\"] = {}, [\"at\"] = {} }}", lua_str(&q.code), num(q.at))).collect();
-    format!("{{ {} }}", rows.join(", "))
-}
-
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.len() > hay.len().saturating_sub(from) {
-        return None;
-    }
-    (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
-}
-
-/// The end (exclusive) of the Lua value that starts at `j`: a brace-matched table (strings respected), or a scalar up to the
-/// next `,`, `;` or `}`.
-fn value_end(b: &[u8], mut j: usize) -> Option<usize> {
-    match *b.get(j)? {
-        b'{' => {
-            let mut depth = 0;
-            while j < b.len() {
-                match b[j] {
-                    b'"' | b'\'' => {
-                        let q = b[j];
-                        j += 1;
-                        while j < b.len() {
-                            if b[j] == b'\\' {
-                                j += 2;
-                                continue;
-                            }
-                            if b[j] == q {
-                                break;
-                            }
-                            j += 1;
-                        }
-                    }
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(j + 1);
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
+/// One srForget entry (`/tsroll clear`): the code whose server uploads to forget (None: all own uploads) and the `at` it was
+/// requested. Malformed entries are skipped like queue entries.
+fn forget_entry(e: &lua::Lv) -> Option<(Option<String>, f64)> {
+    let code = match e.get("code") {
+        None | Some(lua::Lv::Nil) => None,
+        Some(c) => {
+            let s = c.str()?;
+            if !(6..=12).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
             }
-            None
+            Some(s.into())
         }
-        _ => {
-            while j < b.len() && !matches!(b[j], b',' | b';' | b'}') {
-                j += 1;
-            }
-            Some(j)
-        }
-    }
-}
-
-/// The first `srQueue` assignment's value replaced by the queue as Lua source; the rest of the file is kept byte for byte.
-/// No `srQueue` in the text: `["srQueue"] = …` goes into the file's TorporSimDB table (after its opening brace); no TorporSimDB
-/// either: a `TorporSimDB = { … }` assignment is appended (the file's other globals stay).
-///
-/// Single-table assumption (accepted, review r1 nits 7/8): the byte scan can match `srQueue` inside a string value, and queued()
-/// reads every table's `srQueue` while this rewrites only the first assignment found. The addon writes exactly one TorporSimDB
-/// table per SavedVariables file, so in practice there is one queue and one assignment; no restructuring for this release.
-pub fn write_queue(text: &str, entries: &[Queued]) -> String {
-    let lua = queue_lua(entries);
-    let b = text.as_bytes();
-    let ws = |j: &mut usize| while *j < b.len() && (b[*j] as char).is_ascii_whitespace() { *j += 1 };
-    // The assignment `name = …` or `["name"] = …` at `p` -> the byte where the value starts (None: not an assignment, or part of
-    // a longer name).
-    let assign = |p: usize, name: &[u8]| -> Option<usize> {
-        if p.checked_sub(1).is_some_and(|k| { let c = b[k]; (c as char).is_ascii_alphanumeric() || c == b'_' || c == b'$' }) {
-            return None;
-        }
-        let mut j = p + name.len();
-        ws(&mut j);
-        if b.get(j) == Some(&b'"') { // the quoted key form WoW writes: ["srQueue"] = …
-            j += 1;
-            ws(&mut j);
-        }
-        if b.get(j) == Some(&b']') {
-            j += 1;
-            ws(&mut j);
-        }
-        if b.get(j) != Some(&b'=') || b.get(j + 1) == Some(&b'=') {
-            return None;
-        }
-        j += 1;
-        ws(&mut j);
-        Some(j)
     };
-    let mut i = 0;
-    while let Some(p) = find(b, b"srQueue", i) {
-        i = p + b"srQueue".len();
-        let Some(j) = assign(p, b"srQueue") else { continue };
-        let Some(end) = value_end(b, j) else { continue };
-        return format!("{}{lua}{}", &text[..j], &text[end..]);
-    }
-    i = 0;
-    while let Some(p) = find(b, b"TorporSimDB", i) {
-        i = p + b"TorporSimDB".len();
-        let Some(j) = assign(p, b"TorporSimDB") else { continue };
-        if b.get(j) == Some(&b'{') {
-            return format!("{} [\"srQueue\"] = {lua},{}", &text[..=j], &text[j + 1..]);
-        }
-        // `TorporSimDB = nil` or a scalar: fall through and append a fresh table (the last assignment wins)
-    }
-    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    format!("{text}{sep}TorporSimDB = {{ [\"srQueue\"] = {lua} }}\n")
+    let at = e.get("at")?.num().filter(|n| n.is_finite() && *n >= 0.0)?;
+    Some((code, at))
 }
 
-/// One SavedVariables file: upload up to MAX_CODES queued softres codes and write the remaining queue back. Errors are logged,
-/// never returned (entries that stay queued go up with the next sync round).
-pub fn post_file(api: &Api, dirs: &Dirs, path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let all = queued(&text);
-    if all.is_empty() {
-        return; // nothing to do and nothing to write back: the file is not touched
-    }
-    let mut done = vec![false; all.len()];
-    let mut upped = 0;
-    for idx in select(&all) {
-        let q = &all[idx];
-        let (reserves, _) = match fetch_raid(http(), &q.code) {
-            Ok(v) => {
-                let (r, d) = reserves_of(&v);
-                if d > 0 {
-                    dirs.log(&format!("softres {}: {} reserve row(s) failed validation", q.code, d));
-                }
-                (r, d)
-            }
-            Err(e) => {
-                dirs.log(&format!("softres {}: {e}", q.code));
-                continue; // stays queued
-            }
-        };
-        if reserves.is_empty() {
-            dirs.log(&format!("softres {}: nothing to upload, kept for the next run", q.code));
-            continue; // the raid has no usable reserves yet: do not POST an empty batch the server would 400
-        }
-        match api.softres(&q.code, now(), &reserves) {
-            Ok(v) => {
-                let stored = upload_stored(&v);
-                if stored == 0 {
-                    dirs.log(&format!("softres {}: server stored nothing, kept for the next run", q.code));
-                    continue; // a 2xx that stored nothing is not a completion: retry next round
-                }
-                done[idx] = true;
-                upped += 1;
-                if let Some(rej) = v.get("rejected").and_then(Value::as_i64).filter(|n| *n > 0) {
-                    dirs.log(&format!("softres {}: stored {stored}, rejected {rej} (the rest of the code is done)", q.code));
-                }
-            }
-            // 429/5xx/network: keep for the next run. Any other 4xx: the server refuses it for good, drop it.
-            Err(e) if e.downcast_ref::<Retryable>().is_some() => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
-            Err(e) => {
-                done[idx] = true;
-                dirs.log(&format!("softres {}: dropped: {e}", q.code));
-            }
-        }
-    }
-    if !done.iter().any(|d| *d) {
-        return; // every entry stays queued: no write-back, no wake for the file watcher
-    }
-    let remain: Vec<Queued> = all.iter().enumerate().filter(|(i, _)| !done[*i]).map(|(_, q)| q.clone()).collect();
-    match fsx::write_atomic(path, write_queue(&text, &remain).as_bytes()) {
-        Ok(()) => dirs.log(&format!("softres: {upped} code(s) uploaded, {} still queued", remain.len())),
-        Err(e) => dirs.log(&format!("softres queue write-back: {e}")),
-    }
+/// One sync round over every SavedVariables file: upload the softres queue (read-only; what went up goes into state.json, the ack
+/// into Sync.lua) and process the `/tsroll clear` forget lists. Returns the Sync.lua ack ids ("sr.<code>") of the codes completed
+/// or permanently dropped this round. Errors are logged, never returned (entries that stay queued go up with the next round).
+pub fn post(api: &Api, dirs: &Dirs, wow: &Path) -> Vec<String> {
+    post_with(api, dirs, wow, SOFTRES)
 }
 
-/// Every SavedVariables file's softres queue, in one sync round. Errors are logged per file, never returned.
-pub fn post(api: &Api, dirs: &Dirs, wow: &Path) {
+/// `post` against an explicit softres.it base URL (the tests point it at a mock).
+pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> {
+    let mut st = dirs.load_state();
+    let mut changed = false;
+    let mut ids = vec![];
     for p in up::saved_variable_files(wow) {
-        post_file(api, dirs, &p);
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let all = queued(&text);
+        for idx in todo(&st, &all) {
+            let q = &all[idx];
+            let v = match fetch_raid(http(), base, &q.code) {
+                Ok(v) => v,
+                Err(e) => {
+                    dirs.log(&format!("softres {}: {e}", q.code));
+                    continue; // stays queued
+                }
+            };
+            let (reserves, dropped) = reserves_of(&v);
+            if dropped > 0 {
+                dirs.log(&format!("softres {}: {} reserve row(s) failed validation", q.code, dropped));
+            }
+            if reserves.is_empty() {
+                dirs.log(&format!("softres {}: nothing to upload, kept for the next run", q.code));
+                continue; // the raid has no usable reserves yet: do not POST an empty batch the server would 400
+            }
+            let raid = raid_of(&v);
+            match api.softres(&q.code, now(), &reserves, raid.as_deref()) {
+                Ok(v) => {
+                    let stored = upload_stored(&v);
+                    if stored == 0 {
+                        dirs.log(&format!("softres {}: server stored nothing, kept for the next run", q.code));
+                        continue; // a 2xx that stored nothing is not a completion: retry next round
+                    }
+                    st.sr_done.insert(q.code.clone(), q.at);
+                    changed = true;
+                    ids.push(format!("sr.{}", q.code));
+                    if let Some(rej) = v.get("rejected").and_then(Value::as_i64).filter(|n| *n > 0) {
+                        dirs.log(&format!("softres {}: stored {stored}, rejected {rej} (the rest of the code is done)", q.code));
+                    }
+                }
+                // 429/5xx/network: keep for the next run. Any other 4xx: the server refuses it for good, drop it.
+                Err(e) if e.downcast_ref::<Retryable>().is_some() => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
+                Err(e) => {
+                    st.sr_done.insert(q.code.clone(), q.at);
+                    changed = true;
+                    ids.push(format!("sr.{}", q.code));
+                    dirs.log(&format!("softres {}: dropped: {e}", q.code));
+                }
+            }
+        }
+        // /tsroll clear: forget own server uploads, one code or all, each entry once
+        let Ok(parsed) = lua::parse_file(&text) else { continue };
+        for (_, v) in &parsed {
+            let Some(lua::Lv::Table(q)) = v.get("srForget") else { continue };
+            for (_, e) in q {
+                let Some((code, at)) = forget_entry(e) else { continue };
+                let key = code.clone().unwrap_or_else(|| "*".into());
+                if st.sr_forgotten.get(&key).copied().unwrap_or(f64::NEG_INFINITY) >= at {
+                    continue; // forgotten in an earlier run: the file may still hold the entry after a /reload
+                }
+                let what = code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+                match api.softres_forget(code.as_deref()) {
+                    Ok(v) => {
+                        st.sr_forgotten.insert(key, at);
+                        changed = true;
+                        if let Some(n) = v.get("forgotten").and_then(Value::as_i64).filter(|n| *n > 0) {
+                            dirs.log(&format!("softres: forgot {n} own upload(s){what}"));
+                        }
+                    }
+                    Err(e) => dirs.log(&format!("softres forget{what}: kept for the next run: {e}")),
+                }
+            }
+        }
     }
+    if changed && let Err(e) = dirs.save_state(&st) {
+        dirs.log(&format!("softres state: {e}"));
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -398,13 +349,16 @@ mod tests {
         for (i, at) in (0..13).map(|i| [90, 40, 70, 10, 60, 30, 80, 20, 120, 50, 110, 0, 100][i]).enumerate() {
             rows.push(format!("{{ [\"code\"] = \"cod{i:05}\", [\"at\"] = {at} }}"));
         }
-        rows.push("{ [\"code\"] = \"short1\", [\"at\"] = 5 }".into()); // too short
+        rows.push("{ [\"code\"] = \"shrt1\", [\"at\"] = 5 }".into()); // 5 chars: too short
+        rows.push("{ [\"code\"] = \"cod0000000001\", [\"at\"] = 7 }".into()); // 13 chars: too long
         rows.push("{ [\"code\"] = \"abcd-123\", [\"at\"] = 5 }".into()); // not alnum
         rows.push("{ [\"code\"] = \"noat1234\" }".into()); // no at
         rows.push("5".into()); // not a table
+        rows.push("{ [\"code\"] = \"cod000000012\", [\"at\"] = 130 }".into()); // 12 chars: valid, the newest
         let sv = format!("TorporSimDB = {{ [\"srQueue\"] = {{ {} }} }}", rows.join(", "));
         let all = queued(&sv);
-        assert_eq!(all.len(), 13, "malformed entries are skipped");
+        assert_eq!(all.len(), 14, "malformed entries are skipped; 6-12 alnum codes are all valid");
+        assert!(all.iter().any(|q| q.code == "cod000000012"), "a 12-char code is valid");
         let sel = select(&all);
         assert_eq!(sel.len(), MAX_CODES, "a run takes at most 10");
         let codes: Vec<&str> = sel.iter().map(|&i| all[i].code.as_str()).collect();
@@ -419,40 +373,27 @@ mod tests {
     }
 
     #[test]
-    fn write_queue_replaces_in_place_or_appends() {
-        let sv = "TorporSimDB = {\n\t[\"chars\"] = { [\"A-B\"] = { [\"lvl\"] = 80 } },\n\t[\"srQueue\"] = {\n\t\t{ [\"code\"] = \"oldcod1\", [\"at\"] = 5 },\n\t}, -- [1]\n}\n";
-        let entries = vec![Queued { code: "abcd1234".into(), at: 1700000000.0 }, Queued { code: "zzzz9999".into(), at: 1700000001.0 }];
-        let out = write_queue(sv, &entries);
-        assert!(!out.contains("oldcod1"), "the old queue is gone");
-        assert!(out.contains("[\"chars\"]") && out.contains("[\"lvl\"] = 80"), "the rest of the file is kept");
-        let p = lua::parse_file(&out).unwrap();
-        let lua::Lv::Table(t) = p[0].1.get("srQueue").unwrap() else { panic!() };
-        assert_eq!(t.len(), 2);
-        assert_eq!(t[0].1.get("code").unwrap().str(), Some("abcd1234"));
-        assert_eq!(t[0].1.get("at").unwrap().num(), Some(1700000000.0));
-        assert_eq!(t[1].1.get("code").unwrap().str(), Some("zzzz9999"));
-        // an emptied queue: an empty array in place
-        let out = write_queue(sv, &[]);
-        let p = lua::parse_file(&out).unwrap();
-        let lua::Lv::Table(t) = p[0].1.get("srQueue").unwrap() else { panic!() };
-        assert!(t.is_empty() && out.contains("[\"chars\"]"));
-        // no srQueue in the file's TorporSimDB: the key goes in, the file's other data stays
-        let base = "TorporSimDB = { [\"x\"] = 1 }\n";
-        let out = write_queue(base, &entries);
-        let p = lua::parse_file(&out).unwrap();
-        assert_eq!(p[0].1.get("x").unwrap().num(), Some(1.0));
-        let lua::Lv::Table(t) = p[0].1.get("srQueue").unwrap() else { panic!() };
-        assert_eq!(t[0].1.get("code").unwrap().str(), Some("abcd1234"));
-        // no TorporSimDB at all: one is appended
-        let out = write_queue("Other = { [\"y\"] = 2 }\n", &entries);
-        let p = lua::parse_file(&out).unwrap();
-        assert_eq!(p[0].1.get("y").unwrap().num(), Some(2.0), "the other global is kept");
-        let lua::Lv::Table(t) = p[1].1.get("srQueue").unwrap() else { panic!() };
-        assert_eq!(t[0].1.get("code").unwrap().str(), Some("abcd1234"));
-        // a longer name containing srQueue is not an assignment
-        let out = write_queue("TorporSimDB = { [\"mysrQueueX\"] = 1, [\"srQueue\"] = nil }\n", &entries);
-        let p = lua::parse_file(&out).unwrap();
-        let lua::Lv::Table(t) = p[0].1.get("srQueue").unwrap() else { panic!() };
-        assert_eq!(t.len(), 2);
+    fn codes_are_6_to_12_alnum_chars() {
+        let sv = |code: &str| format!("TorporSimDB = {{ [\"srQueue\"] = {{ {{ [\"code\"] = \"{code}\", [\"at\"] = 1 }} }} }}");
+        assert_eq!(queued(&sv("Ab12Cd")).len(), 1, "6 chars");
+        assert_eq!(queued(&sv("QbY6DPKd")).len(), 1, "8 chars");
+        assert_eq!(queued(&sv("Ab12Cd34Ef56")).len(), 1, "12 chars");
+        assert!(queued(&sv("Ab12C")).is_empty(), "5 chars is no softres.it code");
+        assert!(queued(&sv("Ab12Cd34Ef567")).is_empty(), "13 chars is no softres.it code");
+        assert!(queued(&sv("Ab12Cd34Ef-")).is_empty(), "a dash is no code char");
+    }
+
+    #[test]
+    fn the_raid_name_is_taken_from_the_raid_json_like_the_server_cleans_it() {
+        assert_eq!(raid_of(&json!({ "raid": "Molten Core" })).as_deref(), Some("Molten Core"));
+        assert_eq!(raid_of(&json!({ "instance": "Zul'Gurub" })).as_deref(), Some("Zul'Gurub"), "the instance field is the fallback");
+        assert_eq!(raid_of(&json!({ "raid": "Mol\u{0000}ten\t Core" })).as_deref(), Some("Molten Core"), "control chars go");
+        assert_eq!(raid_of(&json!({ "raid": "  Pinned  " })).as_deref(), Some("Pinned"), "trimmed");
+        assert_eq!(raid_of(&json!({ "raid": "X".repeat(60) })).map(|s| s.len()), Some(40), "capped at 40 like the server");
+        assert_eq!(raid_of(&json!({ "raid": 42 })), None, "a non-string is no raid");
+        assert_eq!(raid_of(&json!({ "raid": "   " })), None, "blank is no raid");
+        assert_eq!(raid_of(&json!({})), None);
+        // raid wins over instance when both are present
+        assert_eq!(raid_of(&json!({ "raid": "MC", "instance": "ZG" })).as_deref(), Some("MC"));
     }
 }

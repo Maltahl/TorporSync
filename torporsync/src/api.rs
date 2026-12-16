@@ -197,9 +197,22 @@ impl Api {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/orders").json(&json!({ "items": items })))?.json()?)
     }
     /// One softres.it raid code's reserves (softres.rs) -> `{"stored":N,"rejected":M}`; stored 0 means the entry stays queued, a 4xx
-    /// means the caller drops the entry, 429/5xx keeps it queued.
-    pub fn softres(&self, code: &str, at: u64, reserves: &[Value]) -> Result<Value> {
-        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/softres").json(&json!({ "code": code, "at": at, "reserves": reserves })))?.json()?)
+    /// means the caller drops the entry, 429/5xx keeps it queued. `raid`: the softres.it raid/instance name when the raid JSON
+    /// carries one (server/softres.js keeps it, the addon scopes the shared list with it).
+    pub fn softres(&self, code: &str, at: u64, reserves: &[Value], raid: Option<&str>) -> Result<Value> {
+        let mut b = json!({ "code": code, "at": at, "reserves": reserves });
+        if let Some(r) = raid {
+            b["raid"] = json!(r);
+        }
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/softres").json(&b))?.json()?)
+    }
+    /// `/tsroll clear`: forget the member's own server uploads for one code, or all of them (code = None) -> `{"forgotten":N}`.
+    pub fn softres_forget(&self, code: Option<&str>) -> Result<Value> {
+        let path = match code {
+            Some(c) => format!("/api/sync/softres?code={c}"),
+            None => "/api/sync/softres".into(),
+        };
+        Ok(self.send(self.req(reqwest::Method::DELETE, &path))?.json()?)
     }
     /// One book's price deltas (prices.rs) -> `{"stored":{raw,daily}}`.
     pub fn prices(&self, body: &Value) -> Result<Value> {

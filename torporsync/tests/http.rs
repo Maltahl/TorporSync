@@ -1010,3 +1010,104 @@ fn item_scan_parts_ride_out_the_per_ip_write_limit() {
     assert_eq!(parts, [vec![0, 1, 2], (2..total).collect::<Vec<_>>()].concat(), "part 2 again after the 429, then the rest");
     assert_eq!(d.load_state().items_sent.len(), 1, "the scan is done");
 }
+
+fn sr_setup(sv_text: &str) -> (tempfile::TempDir, Dirs) {
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    fs::write(sv.join("TorporSim.lua"), sv_text).unwrap();
+    (t, d)
+}
+
+fn sr_raid_json() -> Vec<u8> {
+    json(r#"{"raid":"Molten Core","reserves":[{"name":"Bo Fox","items":[19019,19020],"note":"main"}]}"#)
+}
+
+#[test]
+fn softres_queue_goes_up_once_savedvariables_are_never_written_and_the_ack_lands_in_sync_lua() {
+    let ups = Arc::new(Mutex::new(0));
+    let u2 = ups.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        p if p.starts_with("/api/raid/") => (200, sr_raid_json()),
+        "/api/sync/softres" => { *u2.lock().unwrap() += 1; (200, json(r#"{"stored":1,"rejected":0}"#)) }
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["srQueue"] = { { ["code"] = "QbY6DPKd", ["at"] = 100 } } }"#;
+    let (t, d) = sr_setup(sv);
+    let f = t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua");
+    let before = fs::read(&f).unwrap();
+    let api = Api::new(&m.base, Some("tok".into()));
+    let ids = torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    assert_eq!(ids, vec!["sr.QbY6DPKd".to_string()]);
+    assert_eq!(fs::read(&f).unwrap(), before, "the SavedVariables file is never written: WoW owns it and overwrites on /reload");
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 2, "one fetch + one upload");
+        let v: serde_json::Value = serde_json::from_str(&log[1].3).unwrap();
+        assert_eq!(v["code"], "QbY6DPKd");
+        assert_eq!(v["raid"], "Molten Core", "the raid name rides the upload");
+        assert_eq!(v["reserves"][0]["n"], "Bo Fox");
+        assert_eq!(v["reserves"][0]["note"], "main");
+    }
+    // a second run (WoW /reload'ed and the file still holds the entry) uploads nothing again: state.json remembers
+    let ids2 = torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    assert!(ids2.is_empty());
+    assert_eq!(*ups.lock().unwrap(), 1, "the queued entry is not re-uploaded after /reload");
+    // the ack goes into Sync.lua's acked list next to the order ids; the addon prunes the queue from it
+    let ad = t.path().join("Interface/AddOns");
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    inbox::write_sync(&ad, &ids).unwrap();
+    let s = fs::read_to_string(ad.join("TorporSim_Guild/Sync.lua")).unwrap();
+    assert!(s.contains(r#"acked = { "sr.QbY6DPKd" }"#), "{s}");
+}
+
+#[test]
+fn softres_forget_deletes_own_uploads_once_per_entry() {
+    let dels = Arc::new(Mutex::new(0));
+    let d2 = dels.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        u if u.starts_with("/api/sync/softres") => { *d2.lock().unwrap() += 1; (200, json(r#"{"forgotten":1}"#)) }
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["srForget"] = { { ["code"] = "QbY6DPKd", ["at"] = 5 }, { ["at"] = 6 } } }"#;
+    let (t, d) = sr_setup(sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let ids = torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    assert!(ids.is_empty(), "a forget is not an upload: no ack id");
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].0.as_str(), log[0].1.as_str()), ("DELETE", "/api/sync/softres?code=QbY6DPKd"), "/tsroll clear forgets the code's uploads");
+        assert_eq!((log[1].0.as_str(), log[1].1.as_str()), ("DELETE", "/api/sync/softres"), "an entry without a code forgets all own uploads");
+    }
+    torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    assert_eq!(*dels.lock().unwrap(), 2, "the same srForget entries are not forgotten again after a restart");
+}
+
+#[test]
+fn sync_once_uploads_softres_and_orders_and_acks_them_in_sync_lua() {
+    let m = mock(|r| match r.1.as_str() {
+        p if p.starts_with("/api/raid/") => (200, sr_raid_json()),
+        "/api/sync/softres" => (200, json(r#"{"stored":1,"rejected":0}"#)),
+        "/api/sync/orders" => (200, json(r#"{"acked":["ord00001"],"rejected":[]}"#)),
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["srQueue"] = { { ["code"] = "QbY6DPKd", ["at"] = 100 } },
+        ["ordersOut"] = { ["ord00001"] = { ["kind"] = "order", ["char"] = "Mem Ber", ["t"] = 1, ["lines"] = { { ["itemId"] = 13446, ["qty"] = 5, ["price"] = 12000 } } } } }"#;
+    let (t, d) = sr_setup(sv);
+    d.token_set("tok").unwrap();
+    d.save(&torporsync::config::Config { api: Some(m.base.clone()), ..Default::default() }).unwrap(); // sync_once takes the API from the config
+    let ad = t.path().join("Interface/AddOns/TorporSim_Guild");
+    fs::create_dir_all(&ad).unwrap();
+    run::sync_once(&d, t.path()).unwrap();
+    let s = fs::read_to_string(ad.join("Sync.lua")).unwrap();
+    assert!(s.contains("sr.QbY6DPKd"), "the softres ack rides `torporsync sync --now` too: {s}");
+    assert!(s.contains("o.ord00001"), "{s}");
+    {
+        // the raid download itself goes to softres.it (post_with covers the mock there); here the queue must go up to the guild
+        let log = m.log.lock().unwrap();
+        assert!(log.iter().any(|r| r.1 == "/api/sync/softres"), "the softres queue went up");
+        assert!(log.iter().any(|r| r.1 == "/api/sync/orders"), "the order outbox went up");
+    }
+}

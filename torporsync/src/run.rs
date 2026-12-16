@@ -144,12 +144,18 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Api::new(&dirs.api(), Some(token));
     let mut upped = 0;
+    let mut acked = vec![];
     for p in up::saved_variable_files(wow) {
         match up::upload_file(&api, dirs, &p, &api::backoff()[..4]) {
-            Ok((n, acked)) => { upped += n; let _ = write_sync(&api, dirs, wow, &acked, false); }
+            Ok((n, a)) => { upped += n; acked.extend(a); }
             Err(e) => dirs.log(&format!("up-sync {}: {e}", p.display())),
         }
     }
+    // the outboxes that ride the same SavedVariables files, as the daemon's ticks do: orders, the softres queue, price deltas
+    acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
+    crate::prices::post_prices(&api, dirs, wow);
+    acked.extend(crate::softres::post(&api, dirs, wow));
+    let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
     if crate::lfg::post_lfg(&api, dirs, wow) {
         let _ = crate::lfg::sync(&api, dirs, &addons(wow));
@@ -175,18 +181,20 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
     let go = |p: &Path| {
         let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
+        // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua
+        let sr = crate::softres::post(api, dirs, wow);
         let fresh = orders.iter().any(|a| a.starts_with("o."));
         match up::upload_file(api, dirs, p, &api::backoff()[..4]) {
             Ok((n, acked)) => {
                 if n > 0 {
                     dirs.log(&format!("uploaded {n} character export(s)"));
                 }
-                let _ = write_sync(api, dirs, wow, &[orders, acked].concat(), fresh);
+                let _ = write_sync(api, dirs, wow, &[orders, sr, acked].concat(), fresh);
             }
             Err(e) => {
                 dirs.log(&format!("up-sync {}: {e}", p.display()));
-                if !orders.is_empty() {
-                    let _ = write_sync(api, dirs, wow, &orders, fresh);
+                if !orders.is_empty() || !sr.is_empty() {
+                    let _ = write_sync(api, dirs, wow, &[orders, sr].concat(), fresh);
                 }
             }
         }
@@ -203,8 +211,6 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
-        // the softres outbox (TorporSimDB.srQueue): it writes its own queue back into the SavedVariables files
-        crate::softres::post(api, dirs, wow);
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };
     for p in up::saved_variable_files(wow) {
