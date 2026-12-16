@@ -166,14 +166,6 @@ fn fetch_raid(http: &reqwest::blocking::Client, base: &str, code: &str) -> Resul
     resp.json().map_err(|e| anyhow::anyhow!("bad json: {e}"))
 }
 
-fn num(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
-}
-
 /// One srForget entry (`/tsroll clear`): the code whose server uploads to forget (None: all own uploads) and the `at` it was
 /// requested. Malformed entries are skipped like queue entries.
 fn forget_entry(e: &lua::Lv) -> Option<(Option<String>, f64)> {
