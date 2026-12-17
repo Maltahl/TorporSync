@@ -90,6 +90,10 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
     }
     let bytes = api::retry(delays, || api.guild_zip())?;
     let folders = extract(&bytes, addons)?;
+    // replace_dir wipes the old folder and TorporSim_Guild/Sync.lua goes with it (the syncer flag with its
+    // unread acks and kept updates/lists/me). Keep a copy so write_sync merges it back instead of the
+    // flag file starting empty and the next up-cycle re-relaying acked answers.
+    let old_sync = fs::read(target.join("Sync.lua")).ok();
     for (i, f) in folders.iter().enumerate() {
         let dest = addons.join(f);
         if let Err(e) = fsx::replace_dir(&fsx::sibling(&dest, ".new"), &dest) {
@@ -104,6 +108,9 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
         for n in NESTED {
             let _ = fs::remove_dir_all(d.join(n));
         }
+    }
+    if let Some(t) = old_sync {
+        let _ = fs::write(target.join("Sync.lua"), t); // the acks ride the replace back into write_sync's merge
     }
     inbox::write_sync(addons, &[])?; // the replace dropped the syncer flag file
     if let Err(e) = crate::prices::restore(dirs, addons) { dirs.log(&format!("price master restore: {e}")) } // and the price master (next 6-hourly fetch retries)

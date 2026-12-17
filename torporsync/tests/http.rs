@@ -216,6 +216,31 @@ fn guild_zip_installs_each_addon_folder_and_heals_the_old_nesting() {
     assert!(!down::sync_guild(&api, &d, &ad, &FAST).unwrap(), "healed: no reinstall");
 }
 
+// Review P2 (0.6.2): replace_dir wipes the old TorporSim_Guild folder, Sync.lua with its unread acks and
+// kept updates goes with it; write_sync then started from an empty flag file. The acks must survive an
+// update, or the next up-cycle re-relays answers the member already acked.
+#[test]
+fn guild_update_keeps_the_unread_acks_and_updates_in_sync_lua() {
+    let zip = make_zip(&[("TorporSim_Guild/TorporSim_Guild.toc", "v2")]);
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/addon/guild/version" => (200, json(r#"{"build":"2026-12-17"}"#)),
+        "/api/addon/guild.zip" => (200, zip.clone()),
+        _ => (404, vec![]),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let ad = t.path().join("AddOns");
+    fs::create_dir_all(ad.join("TorporSim_Guild")).unwrap();
+    fs::write(ad.join("TorporSim_Guild/Sync.lua"),
+        "TorporSimSync = { syncer = true, ts = 100, acked = { \"kid1.bid1\", \"kid2.bid2\" }, updates = { \"0123456789abcdef.ABC-def_GHI.j0k\" } }\n").unwrap();
+    let api = Api::new(&m.base, Some("t".into()));
+    assert!(down::sync_guild(&api, &d, &ad, &FAST).unwrap());
+    let s = fs::read_to_string(ad.join("TorporSim_Guild/Sync.lua")).unwrap();
+    assert!(s.contains("\"kid1.bid1\"") && s.contains("\"kid2.bid2\""), "the unread acks survive the guild update: {s}");
+    assert!(s.contains("0123456789abcdef.ABC-def_GHI.j0k"), "the kept updates survive the guild update: {s}");
+    assert!(s.contains("syncer = true"), "the syncer flag is rewritten for the new build: {s}");
+}
+
 #[test]
 fn ask_relay_and_answers_land_in_inbox_slots() {
     let m = mock(|r| match r.1.split('?').next().unwrap() {
