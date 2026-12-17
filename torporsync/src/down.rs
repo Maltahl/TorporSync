@@ -100,6 +100,11 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
             for g in &folders[i..] {
                 let _ = fs::remove_dir_all(fsx::sibling(&addons.join(g), ".new"));
             }
+            // a folder after TorporSim_Guild failed: its replace already wiped the acks. Writing the
+            // read-back copy is a no-op when the guild folder survived or was renamed back by replace_dir.
+            if let Some(t) = &old_sync {
+                let _ = fs::write(target.join("Sync.lua"), t);
+            }
             return Err(e).with_context(|| format!("install {f}"));
         }
     }
