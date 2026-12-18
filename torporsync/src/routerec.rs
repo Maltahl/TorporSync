@@ -69,7 +69,7 @@ fn run(r: &lua::Lv) -> Option<Value> {
     }
     let mut b = vec![];
     for x in list(r.get("b"), MAX_BOSSES) {
-        let (Some(bn), Some(k), Some(t)) = (text(x.get("n"), 2), int(x.get("k"), 1, MAX_BOSSES as i64), int(x.get("t"), 0, span)) else { continue };
+        let (Some(bn), Some(k), Some(t)) = (text(x.get("n"), 2).filter(|n| !playerish(n)), int(x.get("k"), 1, MAX_BOSSES as i64), int(x.get("t"), 0, span)) else { continue };
         let mut p = Map::from_iter([("n".into(), json!(bn)), ("k".into(), json!(k)), ("t".into(), json!(t))]);
         if put(&mut p, "m", x.get("m"), 1, 100_000).and(put(&mut p, "x", x.get("x"), XY.0, XY.1)).and(put(&mut p, "y", x.get("y"), XY.0, XY.1)).is_some() { b.push(Value::Object(p)) }
     }
@@ -152,7 +152,7 @@ mod tests {
         { ["n"] = "The Deadmines", ["i"] = 36, ["s"] = 1000, ["e"] = 2800,
           ["f"] = { { ["m"] = 291, ["z"] = "Mast Room", ["t"] = 0 }, { ["m"] = 292, ["z"] = "", ["t"] = 600 }, { ["m"] = 1, ["t"] = 99999 } },
           ["l"] = { { ["a"] = 291, ["b"] = 292, ["x"] = 5000, ["y"] = 4000, ["t"] = 600 }, { ["a"] = 291, ["b"] = 292, ["x"] = 99999, ["t"] = 601 } },
-          ["b"] = { { ["n"] = "Rhahk'Zor", ["k"] = 1, ["t"] = 120, ["m"] = 291, ["x"] = 4100, ["y"] = 2200 }, { ["n"] = "Sneed", ["k"] = 2, ["t"] = 700 } },
+          ["b"] = { { ["n"] = "Rhahk'Zor", ["k"] = 1, ["t"] = 120, ["m"] = 291, ["x"] = 4100, ["y"] = 2200 }, { ["n"] = "Sneed", ["k"] = 2, ["t"] = 700 }, { ["n"] = "Bob Stone-PvP", ["k"] = 3, ["t"] = 800 } },
           ["c"] = { { ["n"] = "Defias Gunpowder", ["m"] = 291, ["x"] = 10, ["y"] = 20 }, { ["n"] = "Bob Stone-PvP", ["m"] = 291 }, { ["n"] = "Corpse of Ann" }, { ["n"] = "bad\1" } },
           ["r"] = { { ["id"] = 596, ["v"] = "seen" }, { ["id"] = 599, ["v"] = "maybe" } } },
         { ["n"] = "Wailing Caverns", ["s"] = 500, ["e"] = 400 } } } } }"#;
@@ -168,6 +168,7 @@ mod tests {
         assert_eq!(r["f"], json!([{ "m": 291, "z": "Mast Room", "t": 0 }, { "m": 292, "z": "", "t": 600 }]), "a floor time past the run is dropped");
         assert_eq!(r["l"], json!([{ "a": 291, "b": 292, "t": 600, "x": 5000, "y": 4000 }]), "an off-map link is dropped");
         assert_eq!(r["b"][1], json!({ "n": "Sneed", "k": 2, "t": 700 }));
+        assert_eq!(r["b"].as_array().unwrap().len(), 2, "a player-like boss name stays home");
         assert_eq!(r["c"], json!([{ "n": "Defias Gunpowder", "m": 291, "x": 10, "y": 20 }]), "player-like and broken names stay home");
         assert_eq!(r["r"], json!([{ "id": 596, "v": "seen" }]));
     }
