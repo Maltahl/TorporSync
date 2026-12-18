@@ -234,6 +234,14 @@ impl Api {
     pub fn routes_forget(&self, src: &str) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/routes?src={src}")))?.json()?)
     }
+    /// GLD-04: the addon's scrubbed errors (errors.rs, consent "errors") -> `{"stored":N}`.
+    pub fn errors(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/errors").json(body))?.json()?)
+    }
+    /// Error reports turned off: the server forgets this account's.
+    pub fn errors_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/errors"))?.json()?)
+    }
     /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
     pub fn items(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)

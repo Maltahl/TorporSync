@@ -156,6 +156,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
     crate::guildbank::post_guildbank(&api, dirs, wow, &mut Default::default());
+    crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -211,6 +212,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
+        crate::errors::post_errors(api, dirs, wow); // GLD-04: consent "errors" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
