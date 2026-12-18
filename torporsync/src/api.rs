@@ -226,6 +226,14 @@ impl Api {
     pub fn farms(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/farms").json(body))?.json()?)
     }
+    /// SYNC-01: one SavedVariables file's finished dungeon runs (routerec.rs, consent "routes") -> `{"stored":N}`.
+    pub fn routes(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/routes").json(body))?.json()?)
+    }
+    /// Route sharing turned off in one SavedVariables file: the server forgets that file's runs (src: farms::src_of, hex).
+    pub fn routes_forget(&self, src: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/routes?src={src}")))?.json()?)
+    }
     /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
     pub fn items(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)

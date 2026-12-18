@@ -1136,3 +1136,40 @@ fn sync_once_uploads_softres_and_orders_and_acks_them_in_sync_lua() {
         assert!(log.iter().any(|r| r.1 == "/api/sync/orders"), "the order outbox went up");
     }
 }
+
+// SYNC-01: the route recorder's staged runs go up with consent "routes" once per change, carry the consent flag, and are forgotten
+// once when the consent goes; nothing goes up while it is off, whatever the file holds
+#[test]
+fn routes_go_up_with_consent_once_per_change_and_are_forgotten_when_withdrawn() {
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/routes") => (200, json(r#"{"stored":1}"#)),
+        ("DELETE", u) if u.starts_with("/api/sync/routes?src=") => (200, json(r#"{"forgotten":1}"#)),
+        _ => (404, json("")),
+    });
+    let sv = r#"TorporSimDB = { ["comms"] = { ["consent"] = { ["routes"] = true } }, ["routerec"] = { ["upload"] = { ["v"] = 1, ["runs"] = {
+        { ["n"] = "The Deadmines", ["i"] = 36, ["s"] = 1000, ["e"] = 2800, ["b"] = { { ["n"] = "Sneed", ["k"] = 1, ["t"] = 700 } }, ["c"] = { { ["n"] = "Bob Stone-PvP" } } } } } } }"#;
+    let (t, d, f) = trail_setup(sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::routerec::post_routes(&api, &d, t.path());
+    torporsync::routerec::post_routes(&api, &d, t.path()); // unchanged: no second call
+    fs::write(&f, sv.replace("= 2800,", "= 2900,")).unwrap();
+    torporsync::routerec::post_routes(&api, &d, t.path());
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["consent"], true);
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["src"].as_str().map(|s| s.len()), Some(16));
+        assert_eq!(v["runs"][0]["b"], serde_json::json!([{ "n": "Sneed", "k": 1, "t": 700 }]));
+        assert_eq!(v["runs"][0]["c"], serde_json::json!([]), "a player-like click never goes up");
+        assert!(!log[0].3.contains("Bob"), "no player name in the body");
+    }
+    fs::write(&f, sv.replace("[\"routes\"] = true", "[\"routes\"] = false")).unwrap();
+    torporsync::routerec::post_routes(&api, &d, t.path());
+    torporsync::routerec::post_routes(&api, &d, t.path());
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST", "POST", "DELETE"], "forgotten once, staged runs without consent never sent");
+    assert_eq!(d.load_state().route_sent.keys().filter(|k| !k.starts_with("forgot|")).count(), 0);
+}
