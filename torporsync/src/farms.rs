@@ -57,6 +57,34 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
     db.then_some((yes, out))
 }
 
+pub const MAX_RUNS: usize = 60; // the addon keeps the last 60 recaps
+const NEEDS_GOLD: i64 = 10_000_000_000; // 1 million gold in copper: the server's cap
+
+/// The finished farms (`TorporSimDB.farmRuns`, Session.lua recaps) for the guild results page, newest first: `{ at, secs, value, kills,
+/// zone, cls?, lvl?, top? }`. Farm, duration, gold, most looted item, class and level only: never bags, a position or a name.
+/// A recap out of bounds is left out. Called only for a file that gave consent "farms".
+pub fn read_runs(text: &str) -> Vec<Value> {
+    let Ok(file) = lua::parse_file(text) else { return vec![] };
+    let mut out = vec![];
+    for (name, v) in file {
+        if name != "TorporSimDB" { continue }
+        let Some(lua::Lv::Table(runs)) = v.get("farmRuns") else { continue };
+        for (_, r) in runs {
+            let (Some(at), Some(secs), Some(value), Some(kills)) = (r.get("at").and_then(|v| int(v, 1, 4_102_444_800)), r.get("secs").and_then(|v| int(v, 120, 86_400)),
+                r.get("value").and_then(|v| int(v, 0, NEEDS_GOLD)), r.get("kills").and_then(|v| int(v, 0, 100_000))) else { continue };
+            let Some(zone) = r.get("zone").and_then(|z| z.str()).filter(|z| (2..=64).contains(&z.chars().count())) else { continue };
+            let mut m = json!({ "at": at, "secs": secs, "value": value, "kills": kills, "zone": zone });
+            if let Some(c) = r.get("cls").and_then(|c| c.str()).filter(|c| (3..=12).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_uppercase())) { m["cls"] = json!(c) }
+            if let Some(l) = r.get("lvl").and_then(|v| int(v, 1, 60)) { m["lvl"] = json!(l) }
+            if let Some(t) = r.get("top").and_then(|v| int(v, 1, 10_000_000)) { m["top"] = json!(t) }
+            out.push(m);
+        }
+    }
+    out.sort_by(|a, b| b["at"].as_i64().cmp(&a["at"].as_i64()));
+    out.truncate(MAX_RUNS);
+    out
+}
+
 /// 64-bit FNV-1a (fixed, unlike std's DefaultHasher)
 pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
@@ -86,13 +114,13 @@ pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
             continue;
         }
         if dirs.load_state().farm_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.farm_sent.remove(&mark)); }
-        let body = json!({ "src": src, "mobs": mobs });
+        let body = json!({ "src": src, "mobs": mobs, "runs": read_runs(&text) });
         let h = up::hash(&body.to_string());
         if dirs.load_state().farm_sent.get(&file) == Some(&h) { continue }
         match api.farms(&body) {
             Ok(_) => {
                 let _ = dirs.update_state(|st| { st.farm_sent.insert(file.clone(), h); });
-                dirs.log(&format!("farms: loot of {} mobs shared with the guild", body["mobs"].as_array().map_or(0, |m| m.len())));
+                dirs.log(&format!("farms: loot of {} mobs and {} finished farms shared with the guild", body["mobs"].as_array().map_or(0, |m| m.len()), body["runs"].as_array().map_or(0, |m| m.len())));
             }
             Err(e) => dirs.log(&format!("farms upload: {e}")),
         }
@@ -136,5 +164,18 @@ mod tests {
         assert_eq!(a, src_of(Path::new("/moved/elsewhere/WTF/Account/FREJ/SavedVariables/TorporSim.lua")), "a moved WoW folder keeps its src");
         assert_ne!(a, src_of(Path::new("/x/_forever_/WTF/Account/ALT/SavedVariables/TorporSim.lua")));
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn finished_farms_are_class_level_gold_and_top_item_only() {
+        let sv = r#"TorporSimDB = { ["farmRuns"] = {
+            { ["at"] = 1000, ["secs"] = 600, ["value"] = 5000, ["kills"] = 40, ["zone"] = "Elwynn Forest", ["cls"] = "PRIEST", ["lvl"] = 12, ["top"] = 2589, ["x"] = 0.5, ["bags"] = { 1 } },
+            { ["at"] = 2000, ["secs"] = 60, ["value"] = 1, ["kills"] = 1, ["zone"] = "Too Short" },
+            { ["at"] = 3000, ["secs"] = 900, ["value"] = 9000, ["kills"] = 3, ["zone"] = "Westfall", ["cls"] = "pr1est", ["lvl"] = 99 } } }"#;
+        let r = read_runs(sv);
+        assert_eq!(r.len(), 2, "a run under 2 minutes is left out: {r:?}");
+        assert_eq!(r[0], json!({ "at": 3000, "secs": 900, "value": 9000, "kills": 3, "zone": "Westfall" }), "newest first; a bad class and level are dropped, the run stays");
+        assert_eq!(r[1], json!({ "at": 1000, "secs": 600, "value": 5000, "kills": 40, "zone": "Elwynn Forest", "cls": "PRIEST", "lvl": 12, "top": 2589 }), "no position, no bags");
+        assert!(read_runs("garbage {{").is_empty());
     }
 }
