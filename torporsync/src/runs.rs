@@ -24,7 +24,7 @@ impl RunsState {
         let sent = std::fs::read_to_string(dirs.data.join("runs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         RunsState { sent, denied: HashSet::new() }
     }
-    fn save(&self, dirs: &Dirs) {
+    pub(crate) fn save(&self, dirs: &Dirs) {
         let r = std::fs::create_dir_all(&dirs.data).map_err(anyhow::Error::from).and_then(|_| crate::fsx::write_atomic(&dirs.data.join("runs.json"), serde_json::to_string(&self.sent)?.as_bytes()));
         if let Err(e) = r {
             dirs.log(&format!("runs state not saved: {e}"));
@@ -35,13 +35,13 @@ impl RunsState {
 /// (t, JSON) items of one kind for one character.
 type Batch = Vec<(i64, Value)>;
 
-fn int(v: Option<&lua::Lv>, lo: i64, hi: i64) -> Option<i64> {
+pub(crate) fn int(v: Option<&lua::Lv>, lo: i64, hi: i64) -> Option<i64> {
     let n = v?.num()?;
     (n.fract() == 0.0 && n >= lo as f64 && n <= hi as f64).then_some(n as i64)
 }
 
 /// A string of 1..=max chars (min 0 when `empty`) without control characters.
-fn s(v: Option<&lua::Lv>, max: usize, empty: bool) -> Option<String> {
+pub(crate) fn s(v: Option<&lua::Lv>, max: usize, empty: bool) -> Option<String> {
     let t = v?.str()?;
     (t.chars().count() <= max && (empty || !t.is_empty()) && !t.chars().any(|c| c.is_control())).then(|| t.to_string())
 }
@@ -51,7 +51,7 @@ fn opt<T>(v: Option<&lua::Lv>, f: impl Fn(&lua::Lv) -> Option<T>) -> Option<Opti
     match v { None | Some(lua::Lv::Nil) => Some(None), Some(x) => f(x).map(Some) }
 }
 
-fn items(v: Option<&lua::Lv>) -> Vec<&lua::Lv> {
+pub(crate) fn items(v: Option<&lua::Lv>) -> Vec<&lua::Lv> {
     match v { Some(lua::Lv::Table(t)) => t.iter().map(|x| &x.1).collect(), _ => vec![] }
 }
 

@@ -20,6 +20,7 @@ pub mod prices;
 pub mod routerec;
 pub mod run;
 pub mod runs;
+pub mod signups;
 pub mod softres;
 pub mod strip;
 pub mod trail;

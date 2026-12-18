@@ -205,6 +205,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::trail::post_trail(api, dirs, wow, &mut trail.borrow_mut());
         crate::journey::post_journey(api, dirs, wow, &mut journey.borrow_mut());
         crate::runs::post_runs(api, dirs, wow, &mut runs.borrow_mut());
+        crate::signups::post_signups(api, dirs, wow, &mut runs.borrow_mut());
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
