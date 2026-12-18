@@ -17,6 +17,7 @@ pub mod mylists;
 pub mod orders;
 pub mod positions;
 pub mod prices;
+pub mod profcd;
 pub mod routerec;
 pub mod run;
 pub mod runs;

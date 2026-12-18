@@ -192,6 +192,10 @@ impl Api {
     pub fn positions(&self, items: &[Value], bounds: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/positions").json(&json!({ "items": items, "mapBounds": bounds })))?.json()?)
     }
+    /// Members' profession cooldowns (profcd.rs) -> `{"stored":N}`.
+    pub fn profcd(&self, items: &[Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/profcd").json(&json!({ "items": items })))?.json()?)
+    }
     /// The addon's order outbox items (orders.rs) -> `{"acked":[oid],"rejected":[{id,reason}]}`.
     pub fn orders(&self, items: &[Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/orders").json(&json!({ "items": items })))?.json()?)

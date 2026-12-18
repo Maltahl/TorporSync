@@ -179,6 +179,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let journey = std::cell::RefCell::new(crate::journey::JourneyState::load(dirs));
     let runs = std::cell::RefCell::new(crate::runs::RunsState::load(dirs));
     let pos = std::cell::RefCell::new(crate::positions::PosState::default());
+    let cd = std::cell::RefCell::new(crate::profcd::CdState::default());
     let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
     let go = |p: &Path| {
         let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
@@ -206,6 +207,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::journey::post_journey(api, dirs, wow, &mut journey.borrow_mut());
         crate::runs::post_runs(api, dirs, wow, &mut runs.borrow_mut());
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
+        crate::profcd::post_profcd(api, dirs, wow, &mut cd.borrow_mut()); // CRF-02: members' profession cooldowns, consent "profcd" only
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
