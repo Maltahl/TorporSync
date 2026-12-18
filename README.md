@@ -21,6 +21,9 @@ then keeps running while you play. Other commands:
 
 What goes up is always behind the addon's own consent boxes. Dungeon routes (consent "routes"): your finished dungeon runs (floors,
 boss kill times and spots, clicked objects, rares seen) without any player names; turning the box off makes the guild server forget them.
+Player ratings (consent "ratings"): only the ratings you chose to share with your guild (thumb, tags, weight; a note only if you also ticked "Share note") go up,
+never a private note; the guild's rating totals (2+ raters, no rater names) come down into the guild addon. Turning the box off makes the guild server forget your ratings
+and removes the totals from this computer.
 
 ## Build
 `cd torporsync && cargo build --release` (Rust stable). CI builds all three on every tag `v*` (`.github/workflows/torporsync.yml`).

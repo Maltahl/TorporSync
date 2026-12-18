@@ -130,6 +130,17 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
         }));
     }
     {
+        // the guild's rating totals (consent "ratings"): at start, then every hour; the addon reads them at the next /reload
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::ratings::sync(&api, &dirs, &addons(&wow), &wow) {
+                Ok(n) => dirs.log(&format!("guild ratings: {n} bytes")),
+                Err(e) => dirs.log(&format!("guild ratings: {e}")),
+            }
+            thread::sleep(Duration::from_secs(3600));
+        }));
+    }
+    {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
         hs.push(thread::spawn(move || answer_loop(&api, &dirs, &wow, 25)));
     }
@@ -155,6 +166,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
+    crate::ratings::post_ratings(&api, dirs, wow); // SOC-09: consent "ratings" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -209,6 +221,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
+        crate::ratings::post_ratings(api, dirs, wow); // SOC-09: shared player ratings, consent "ratings" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }

@@ -1173,3 +1173,47 @@ fn routes_go_up_with_consent_once_per_change_and_are_forgotten_when_withdrawn() 
     assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST", "POST", "DELETE"], "forgotten once, staged runs without consent never sent");
     assert_eq!(d.load_state().route_sent.keys().filter(|k| !k.starts_with("forgot|")).count(), 0);
 }
+
+// SOC-09: shared player ratings go up with consent "ratings" once per change (unshared ones and private notes never), are forgotten once when the
+// consent goes; the guild totals come down into TorporSim_Guild/Ratings.lua only while some file has the consent
+#[test]
+fn ratings_go_up_with_consent_filtered_once_per_change_and_totals_come_down_only_with_consent() {
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/ratings") => (200, json(r#"{"stored":1,"rejected":0}"#)),
+        ("DELETE", "/api/sync/ratings") => (200, json(r#"{"forgotten":1}"#)),
+        ("GET", "/api/ratings/aggregate") => (200, json(r#"{"at":5,"ratings":{"pvp/dax holt":{"up":3,"down":1,"raters":4,"score":0.5,"tags":{"1":2}}}}"#)),
+        _ => (404, json("")),
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = true }} }}, ["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{
+        ["pvp/dax holt"] = {{ ["nm"] = "Dax Holt", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["note"] = "SECRETNOTE", ["s"] = true, ["sn"] = false, ["w"] = 0.8, ["e"] = {e}, ["at"] = {a} }},
+        ["pvp/gus holt"] = {{ ["nm"] = "Gus Holt", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = -1, ["tg"] = 64, ["note"] = "PRIVATENAME", ["s"] = false, ["w"] = 0.8, ["e"] = {e}, ["at"] = {a} }} }} }} }}"#,
+        e = now - 3600, a = now - 60);
+    let (t, d, f) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::ratings::post_ratings(&api, &d, t.path());
+    torporsync::ratings::post_ratings(&api, &d, t.path()); // unchanged: no second call
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].2.as_deref(), Some("Bearer tok"));
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!((v["consent"].clone(), v["v"].clone(), v["char"].clone()), (true.into(), 1.into(), "Ann Stone".into()));
+        assert_eq!(v["ratings"].as_array().unwrap().len(), 1, "only the shared rating goes");
+        assert!(!log[0].3.contains("SECRETNOTE") && !log[0].3.contains("PRIVATENAME") && !log[0].3.contains("Gus"), "no private note, no unshared player: {}", log[0].3);
+    }
+    // the totals come down into the guild addon folder
+    let addons = t.path().join("AddOns");
+    fs::create_dir_all(addons.join("TorporSim_Guild")).unwrap();
+    assert!(torporsync::ratings::sync(&api, &d, &addons, t.path()).unwrap() > 0);
+    let lua = fs::read_to_string(addons.join("TorporSim_Guild/Ratings.lua")).unwrap();
+    assert!(lua.contains("TorporSimRatings") && lua.contains("pvp/dax holt"), "{lua}");
+    // consent off: forgotten once, nothing staged goes up, the totals file goes
+    fs::write(&f, sv.replace("[\"ratings\"] = true", "[\"ratings\"] = false")).unwrap();
+    torporsync::ratings::post_ratings(&api, &d, t.path());
+    torporsync::ratings::post_ratings(&api, &d, t.path());
+    assert_eq!(torporsync::ratings::sync(&api, &d, &addons, t.path()).unwrap(), 0);
+    assert!(!addons.join("TorporSim_Guild/Ratings.lua").exists(), "no consent: no guild ratings on this machine");
+    let log = m.log.lock().unwrap();
+    assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST", "GET", "DELETE"], "forgotten once; the download needs consent");
+}

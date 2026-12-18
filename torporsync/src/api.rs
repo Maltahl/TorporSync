@@ -234,6 +234,20 @@ impl Api {
     pub fn routes_forget(&self, src: &str) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/routes?src={src}")))?.json()?)
     }
+    /// SOC-09: the shared player ratings of one account (ratings.rs, consent "ratings") -> `{"stored","rejected"}`.
+    pub fn ratings(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/ratings").json(body))?.json()?)
+    }
+    /// Rating sharing turned off: the server forgets this account's ratings.
+    pub fn ratings_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/ratings"))?.json()?)
+    }
+    /// The guild's rating totals (ratings.rs) -> `{"at","ratings":{"<realm>/<first surname>":{"up","down","raters","score","tags"}}}`.
+    pub fn ratings_aggregate(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/ratings/aggregate"))?.take(4 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
     /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
     pub fn items(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)
