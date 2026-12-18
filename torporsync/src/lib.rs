@@ -6,6 +6,7 @@ pub mod discover;
 pub mod down;
 pub mod farms;
 pub mod fsx;
+pub mod guildbank;
 pub mod imports;
 pub mod inbox;
 pub mod itemscan;

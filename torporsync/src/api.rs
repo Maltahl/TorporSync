@@ -278,6 +278,14 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/guild/wants"))?.take(4 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
+    /// The guild bank character's reads (guildbank.rs, consent "bankchar") -> `{"stored": N}`.
+    pub fn guildbank_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/guildbank").json(body))?.json()?)
+    }
+    /// Consent "bankchar" withdrawn: the server forgets this account's guild bank parts.
+    pub fn guildbank_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/guildbank"))?.json()?)
+    }
     /// Guild LFG board (lfg.rs down-sync) -> `{"at", "ttl", "staleAfter", "posts": [...]}`.
     pub fn guild_lfg(&self) -> Result<Value> {
         let mut out = vec![];
