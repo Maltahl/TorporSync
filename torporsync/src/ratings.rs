@@ -1,10 +1,10 @@
 //! SOC-09: same-faction player ratings. The addon (Rating.lua, consent "ratings", off by default) keeps `TorporSimDB.ratings = { me, main, r = { [key] = {
 //! nm, rg, f, u, tg, note, s, sn, w, e, at } } }`. Up: only the ratings with `s = true` (the member chose to share), a note only when `sn = true` too, only with
-//! the consent, to `POST /api/sync/ratings` when the set changed (`state.json rating_sent`: per file a hash; consent off or never given: `DELETE /api/sync/ratings`
-//! once per withdrawal). Every field is re-checked here (bounds, tag pairing, no control characters). Down: `GET /api/ratings/aggregate` (totals only, no rater names,
+//! the consent, to `POST /api/sync/ratings` when the set changed (`state.json rating_sent["all"]`: the hash of the union of all consenting files; no file consents:
+//! `DELETE /api/sync/ratings` once per withdrawal). Every field is re-checked here (bounds, tag pairing, no control characters). Down: `GET /api/ratings/aggregate` (totals only, no rater names,
 //! 2+ raters) -> `AddOns/TorporSim_Guild/Ratings.lua` (`TorporSimRatings = { at, agg = { ["pvp/dax holt"] = { up, down, raters, score, tags = { [1] = 3 } } } }`)
 //! when some file has the consent; without it the file goes. The JSON becomes Lua source, so keys and numbers are whitelisted.
-use crate::{api::Api, config::Dirs, farms, fsx, inbox::lua_str, lua, up};
+use crate::{api::Api, config::Dirs, fsx, inbox::lua_str, lua, up};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -72,36 +72,49 @@ pub fn read(text: &str, now: i64) -> Option<(bool, String, String, Vec<Value>)> 
 
 fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-/// Send each consenting file's shared ratings when they changed; forget on the server once when consent was withdrawn. Errors are logged, tried again next pass.
+/// Send the shared ratings of every consenting SavedVariables file as ONE set (the server keeps one set per account, so two WoW accounts must not replace
+/// each other's), when it changed; forget on the server once when no file consents any more. Errors are logged, tried again next pass.
 pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
+    let (mut any_yes, mut any_file, mut me, mut main, mut all) = (false, false, String::new(), String::new(), Vec::<Value>::new());
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
-        let Some((yes, me, main, list)) = read(&text, now_secs()) else { continue };
-        let (file, src) = (p.display().to_string(), farms::src_of(&p));
-        let mark = format!("forgot|{src}");
-        if !yes {
-            if dirs.load_state().rating_sent.contains_key(&mark) { continue }
-            let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.rating_sent.remove(&file); st.rating_sent.insert(mark.clone(), 1); }); };
-            match api.ratings_forget() {
-                Ok(_) => done("ratings: sharing is off, the guild server forgot them"),
-                Err(e) if e.to_string().contains("HTTP 403") => done(&format!("ratings forget: {e} (not asked again)")),
-                Err(e) => dirs.log(&format!("ratings forget: {e}")),
-            }
-            continue;
+        let Some((yes, m, mn, list)) = read(&text, now_secs()) else { continue };
+        any_file = true;
+        if !yes { continue }
+        any_yes = true;
+        if me.is_empty() { (me, main) = (m, mn) }
+        all.extend(list);
+    }
+    if !any_file { return }
+    let mark = "forgot|all".to_string();
+    if !any_yes {
+        if dirs.load_state().rating_sent.contains_key(&mark) { return }
+        let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.rating_sent.retain(|_, _| false); st.rating_sent.insert(mark.clone(), 1); }); };
+        match api.ratings_forget() {
+            Ok(_) => done("ratings: sharing is off, the guild server forgot them"),
+            Err(e) if e.to_string().contains("HTTP 403") => done(&format!("ratings forget: {e} (not asked again)")),
+            Err(e) => dirs.log(&format!("ratings forget: {e}")),
         }
-        if dirs.load_state().rating_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.rating_sent.remove(&mark)); }
-        if me.is_empty() { continue } // no rating character named yet: nothing to attribute the set to
-        let body = json!({ "consent": true, "v": 1, "char": me, "main": main, "ratings": list });
-        let h = up::hash(&body.to_string());
-        if dirs.load_state().rating_sent.get(&file) == Some(&h) { continue }
-        if list.is_empty() && !dirs.load_state().rating_sent.contains_key(&file) { continue } // never shared anything: nothing to replace
-        match api.ratings(&body) {
-            Ok(_) => {
-                let _ = dirs.update_state(|st| { st.rating_sent.insert(file.clone(), h); });
-                dirs.log(&format!("ratings: {} shared with the guild", list.len()));
-            }
-            Err(e) => dirs.log(&format!("ratings upload: {e}")),
+        return;
+    }
+    if dirs.load_state().rating_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.rating_sent.remove(&mark)); }
+    if me.is_empty() { return } // no rating character named yet: nothing to attribute the set to
+    // one rating per (player, realm): the newest edit wins across files
+    all.sort_by_key(|r| -r["at"].as_i64().unwrap_or(0));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|r| seen.insert(format!("{}|{}", r["n"], r["g"])));
+    all.truncate(MAX_RATINGS);
+    let body = json!({ "consent": true, "v": 1, "char": me, "main": main, "ratings": all });
+    let h = up::hash(&body.to_string());
+    let state = dirs.load_state();
+    if state.rating_sent.get("all") == Some(&h) { return }
+    if all.is_empty() && !state.rating_sent.contains_key("all") { return } // never shared anything: nothing to replace
+    match api.ratings(&body) {
+        Ok(_) => {
+            let _ = dirs.update_state(|st| { st.rating_sent.insert("all".into(), h); });
+            dirs.log(&format!("ratings: {} shared with the guild", all.len()));
         }
+        Err(e) => dirs.log(&format!("ratings upload: {e}")),
     }
 }
 

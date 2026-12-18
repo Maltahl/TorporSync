@@ -1217,3 +1217,33 @@ fn ratings_go_up_with_consent_filtered_once_per_change_and_totals_come_down_only
     let log = m.log.lock().unwrap();
     assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST", "GET", "DELETE"], "forgotten once; the download needs consent");
 }
+
+// SOC-09: two WoW accounts, one says yes and one no: the "no" file must not make the server forget the "yes" file's ratings, and the union goes up as one set
+#[test]
+fn ratings_of_two_files_go_up_as_one_set_and_a_no_file_forgets_nothing() {
+    let m = mock(|r| match (r.0.as_str(), r.1.as_str()) {
+        ("POST", "/api/sync/ratings") => (200, json(r#"{"stored":2,"rejected":0}"#)),
+        ("DELETE", "/api/sync/ratings") => (200, json(r#"{"forgotten":1}"#)),
+        _ => (404, json("")),
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sv = |yes: bool, who: &str, me: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = {yes} }} }}, ["ratings"] = {{ ["me"] = "{me}", ["main"] = "{me}", ["r"] = {{
+        ["x"] = {{ ["nm"] = "{who}", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {e}, ["at"] = {a} }} }} }} }}"#, e = now - 3600, a = now - 60);
+    let (t, d, _f) = trail_setup(&sv(true, "Dax Holt", "Ann Stone"));
+    let b = t.path().join("WTF/Account/B/SavedVariables");
+    fs::create_dir_all(&b).unwrap();
+    fs::write(b.join("TorporSim.lua"), sv(false, "Fay Holt", "Bo Vale")).unwrap();
+    let api = Api::new(&m.base, Some("tok".into()));
+    torporsync::ratings::post_ratings(&api, &d, t.path());
+    {
+        let log = m.log.lock().unwrap();
+        assert_eq!(log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["POST"], "a file without consent forgets nothing while another consents");
+        let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+        assert_eq!(v["ratings"].as_array().unwrap().len(), 1, "only the consenting file's ratings: {}", log[0].3);
+    }
+    fs::write(b.join("TorporSim.lua"), sv(true, "Fay Holt", "Bo Vale")).unwrap();
+    torporsync::ratings::post_ratings(&api, &d, t.path());
+    let log = m.log.lock().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&log[1].3).unwrap();
+    assert_eq!(v["ratings"].as_array().unwrap().len(), 2, "both files' shared ratings as one set");
+}

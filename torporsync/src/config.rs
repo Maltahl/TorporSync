@@ -43,7 +43,7 @@ pub struct State {
     #[serde(default)]
     pub route_sent: std::collections::HashMap<String, u64>, // routerec.rs: per SavedVariables path the hash of the staged runs that went up, "forgot|<src>" = forgotten after a withdrawal
     #[serde(default)]
-    pub rating_sent: std::collections::HashMap<String, u64>, // ratings.rs: per SavedVariables path the hash of the shared ratings that went up, "forgot|<src>" = forgotten after a withdrawal
+    pub rating_sent: std::collections::HashMap<String, u64>, // ratings.rs: "all" = the hash of the shared ratings (the union of the consenting files) that went up, "forgot|all" = forgotten after the last consent went
     #[serde(default)]
     pub items_sent: std::collections::HashMap<String, u64>, // itemscan.rs: per SavedVariables path the `at` of the item scan that went up
     #[serde(default)]
