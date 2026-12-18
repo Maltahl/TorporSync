@@ -176,6 +176,10 @@ impl Api {
     pub fn runs(&self, char: &str, runs: &[&Value], trophies: &[&Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/runs").json(&json!({ "char": char, "runs": runs, "trophies": trophies })))?.json()?)
     }
+    /// Confirmed loot awards of one character ("First-Surname") -> `{"stored":N}`; 403 when the character is not on this account.
+    pub fn awards(&self, char: &str, awards: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/loot-awards").json(&json!({ "char": char, "awards": awards })))?.json()?)
+    }
     /// Trail chunks of one character ("Name-Realm") -> `{"stored":N}`; 403 when the character is not on this account.
     pub fn trail(&self, char: &str, chunks: &[&Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/trail").json(&json!({ "char": char, "chunks": chunks })))?.json()?)

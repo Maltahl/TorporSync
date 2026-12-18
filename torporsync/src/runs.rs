@@ -298,6 +298,69 @@ pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
     if dirty {
         st.save(dirs);
     }
+    post_awards(api, dirs, wow, st);
+}
+
+
+/// Award history (LOOT-05): `chars[c].awards` entries the player confirmed ("Send awards to site", `up = true`), only under the "podium"
+/// consent. Guildmates (and you) go up by name; anyone else only as "Non-guild <Class>" (never the name). One entry per run/item/winner.
+pub const MAX_AWARDS: usize = 200;
+
+fn award(x: &lua::Lv) -> Option<Value> {
+    if !matches!(x.get("up"), Some(lua::Lv::Bool(true))) { return None }
+    let to = s(x.get("to"), 60, false)?;
+    let guild = matches!(x.get("guild"), Some(lua::Lv::Bool(true)));
+    let cls = opt(x.get("cls"), |v| s(Some(v), 20, false))?;
+    let who = if guild { to } else { non_guild(cls.as_deref().unwrap_or("player")) };
+    let mut j = json!({ "run": s(x.get("run"), 80, false)?, "item": int(x.get("item"), 1, 10_000_000)?, "to": who, "at": int(x.get("at"), 1, i64::MAX >> 11)? });
+    if let Some(v) = opt(x.get("how"), |v| s(Some(v), 12, false).filter(|v| ["roll", "de", "council", "masterloot", "softres", "session"].contains(&v.as_str())))? { j["how"] = json!(v) }
+    if let Some(v) = opt(x.get("inst"), |v| s(Some(v), 40, false))? { j["inst"] = json!(v) }
+    Some(j)
+}
+
+/// (char, awards oldest first) of every confirmed award in one file; none without the podium consent.
+pub fn awards_in(text: &str) -> Vec<(String, Vec<Value>)> {
+    let mut out = vec![];
+    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+        if !matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("podium")), Some(lua::Lv::Bool(true))) { continue }
+        let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
+        for (k, c) in chars {
+            let lua::Lv::Str(name) = k else { continue };
+            let mut l: Vec<Value> = items(c.get("awards")).into_iter().filter_map(award).collect();
+            l.sort_by_key(|a| a["at"].as_i64().unwrap_or(0));
+            if !l.is_empty() { out.push((name.clone(), l)) }
+        }
+    }
+    out
+}
+
+fn award_key(c: &str, a: &Value) -> String { format!("{c}#a#{}#{}#{}", a["run"].as_str().unwrap_or(""), a["item"], a["to"].as_str().unwrap_or("")) }
+
+/// Upload the awards not sent yet (the server stores each run/item/winner once). Errors are logged, never returned.
+pub fn post_awards(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
+    let mut by_char: HashMap<String, Vec<Value>> = HashMap::new();
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+        for (c, l) in awards_in(&t) {
+            if st.denied.contains(&c) { continue }
+            let e = by_char.entry(c.clone()).or_default();
+            e.extend(l.into_iter().filter(|a| !st.sent.contains_key(&award_key(&c, a))));
+        }
+    }
+    let mut dirty = false;
+    for (c, mut l) in by_char {
+        l.dedup_by(|a, b| a == b);
+        l.truncate(MAX_AWARDS);
+        if l.is_empty() { continue }
+        let refs: Vec<&Value> = l.iter().collect();
+        match api.awards(&c, &refs) {
+            Ok(_) => { for a in &l { st.sent.insert(award_key(&c, a), 1); } dirty = true }
+            Err(e) => {
+                if e.to_string().contains("HTTP 403") { st.denied.insert(c.clone()); }
+                dirs.log(&format!("award upload for {c} failed: {e}"));
+            }
+        }
+    }
+    if dirty { st.save(dirs); }
 }
 
 #[cfg(test)]
@@ -384,5 +447,24 @@ mod tests {
         assert!(runs_in(&file(r#"["consent"] = { ["podium"] = false }, ["ver"] = { ["podium"] = 2 }"#))[0].1[0].1.get("replays").is_none());
         let solo = runs_in(&file(r#"["consent"] = { ["podium"] = true }, ["ver"] = { ["podium"] = 2 }"#).replace("[\"guild\"] = true,", ""));
         assert!(solo[0].1[0].1.get("replays").is_none(), "only guild runs");
+    }
+
+    #[test]
+    fn awards_go_up_only_confirmed_under_consent_and_outsiders_never_by_name() {
+        let aw = r#"["awards"] = { { ["run"] = "ony-5", ["item"] = 19019, ["to"] = "Ann Bo", ["guild"] = true, ["at"] = 7, ["how"] = "council", ["up"] = true },
+            { ["run"] = "ony-5", ["item"] = 19020, ["to"] = "Pug Gy", ["guild"] = false, ["cls"] = "ROGUE", ["at"] = 6, ["how"] = "roll", ["up"] = true },
+            { ["run"] = "ony-5", ["item"] = 19021, ["to"] = "Pug Gy", ["at"] = 8, ["up"] = true },
+            { ["run"] = "ony-5", ["item"] = 19022, ["to"] = "Ann Bo", ["guild"] = true, ["at"] = 9 },
+            { ["run"] = "ony-5", ["item"] = -4, ["to"] = "Ann Bo", ["guild"] = true, ["at"] = 9, ["up"] = true } }"#;
+        let file = |consent: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["podium"] = {consent} }} }}, ["chars"] = {{ ["A-B"] = {{ {aw} }} }} }}"#);
+        let y = awards_in(&file("true"));
+        let l = &y[0].1;
+        assert_eq!(l.len(), 3, "unconfirmed and invalid rows are dropped");
+        assert_eq!(l[0], json!({"run":"ony-5","item":19020,"to":"Non-guild Rogue","at":6,"how":"roll"}));
+        assert_eq!(l[2]["to"], json!("Non-guild Player"), "no class: still no name");
+        assert_eq!(l[1]["to"], json!("Ann Bo"));
+        assert!(!y[0].1.iter().any(|a| a.to_string().contains("Pug")));
+        assert!(awards_in(&file("false")).is_empty(), "no podium consent: nothing");
+        assert_eq!(award_key("A-B", &l[1]), "A-B#a#ony-5#19019#Ann Bo");
     }
 }
