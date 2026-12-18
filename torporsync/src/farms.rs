@@ -68,6 +68,8 @@ pub fn read_runs(text: &str) -> Vec<Value> {
     let mut out = vec![];
     for (name, v) in file {
         if name != "TorporSimDB" { continue }
+        // finished farms went up only under consent version 2 (Consent.lua farms 2: its text names them)
+        if v.get("comms").and_then(|c| c.get("ver")).and_then(|c| c.get("farms")).and_then(|x| x.num()).unwrap_or(1.0) < 2.0 { continue }
         let Some(lua::Lv::Table(runs)) = v.get("farmRuns") else { continue };
         for (_, r) in runs {
             let (Some(at), Some(secs), Some(value), Some(kills)) = (r.get("at").and_then(|v| int(v, 1, 4_102_444_800)), r.get("secs").and_then(|v| int(v, 120, 86_400)),
@@ -168,7 +170,7 @@ mod tests {
 
     #[test]
     fn finished_farms_are_class_level_gold_and_top_item_only() {
-        let sv = r#"TorporSimDB = { ["farmRuns"] = {
+        let sv = r#"TorporSimDB = { ["comms"] = { ["ver"] = { ["farms"] = 2 } }, ["farmRuns"] = {
             { ["at"] = 1000, ["secs"] = 600, ["value"] = 5000, ["kills"] = 40, ["zone"] = "Elwynn Forest", ["cls"] = "PRIEST", ["lvl"] = 12, ["top"] = 2589, ["x"] = 0.5, ["bags"] = { 1 } },
             { ["at"] = 2000, ["secs"] = 60, ["value"] = 1, ["kills"] = 1, ["zone"] = "Too Short" },
             { ["at"] = 3000, ["secs"] = 900, ["value"] = 9000, ["kills"] = 3, ["zone"] = "Westfall", ["cls"] = "pr1est", ["lvl"] = 99 } } }"#;
@@ -176,6 +178,7 @@ mod tests {
         assert_eq!(r.len(), 2, "a run under 2 minutes is left out: {r:?}");
         assert_eq!(r[0], json!({ "at": 3000, "secs": 900, "value": 9000, "kills": 3, "zone": "Westfall" }), "newest first; a bad class and level are dropped, the run stays");
         assert_eq!(r[1], json!({ "at": 1000, "secs": 600, "value": 5000, "kills": 40, "zone": "Elwynn Forest", "cls": "PRIEST", "lvl": 12, "top": 2589 }), "no position, no bags");
+        assert!(read_runs(&sv.replace("[\"farms\"] = 2", "[\"farms\"] = 1")).is_empty(), "consent given under the old text: the finished farms stay home");
         assert!(read_runs("garbage {{").is_empty());
     }
 }
