@@ -247,6 +247,71 @@ pub fn runs_in(text: &str) -> Vec<Found> {
     out
 }
 
+/// A raid boss try (Attempts.lua `raidTries`): boss, kill or wipe, the lowest boss health seen. The meter totals (damage, healing, interrupts,
+/// dispels) go only under the "podium" consent; a name that is not a guild member's is already "Non-guild <Class>" in the addon.
+fn raid_try(x: &lua::Lv, podium: bool) -> Option<(i64, Value)> {
+    let start = int(x.get("start"), 1, i64::MAX >> 11)?;
+    let kill = match x.get("kill") { Some(lua::Lv::Bool(b)) => *b, _ => return None };
+    let mut j = json!({ "id": s(x.get("id"), 100, false)?, "inst": s(x.get("inst"), 40, false)?, "boss": s(x.get("boss"), 60, false)?, "start": start,
+        "dur": int(x.get("dur"), 0, 4 * 3600)?, "kill": kill, "pct": int(x.get("pct"), 0, 100)? });
+    if let Some(n) = opt(x.get("size"), |v| int(Some(v), 1, 40))? { j["size"] = json!(n) }
+    if podium {
+        let mut m = serde_json::Map::new();
+        for cat in ["dmg", "heal", "int", "disp"] {
+            let l: Vec<Value> = items(x.get("meters").and_then(|m| m.get(cat))).into_iter().take(40)
+                .filter_map(|e| Some(json!({ "name": s(e.get("name"), 60, false)?, "v": int(e.get("v"), 0, 1_000_000_000_000)? }))).collect();
+            if !l.is_empty() { m.insert(cat.to_string(), Value::Array(l)); }
+        }
+        if !m.is_empty() { j["meters"] = Value::Object(m); }
+    }
+    Some((start, j))
+}
+
+/// (char, raid tries) of every valid entry in one file, oldest first.
+pub fn tries_in(text: &str) -> Vec<(String, Vec<(i64, Value)>)> {
+    let mut out = vec![];
+    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+        let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
+        let podium = matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("podium")), Some(lua::Lv::Bool(true)));
+        for (k, c) in chars {
+            let lua::Lv::Str(name) = k else { continue };
+            let mut t: Vec<_> = items(c.get("raidTries")).into_iter().filter_map(|x| raid_try(x, podium)).collect();
+            t.sort_by_key(|x| x.0);
+            if !t.is_empty() { out.push((name.clone(), t)); }
+        }
+    }
+    out
+}
+
+/// Upload the raid tries newer than the last uploaded `start` per character (state key "char#r"), <= 100 a request.
+fn post_tries(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) -> bool {
+    let mut by_char: HashMap<String, Batch> = HashMap::new();
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+        for (c, tries) in tries_in(&t) {
+            if st.denied.contains(&c) { continue }
+            let after = st.sent.get(&format!("{c}#r")).copied().unwrap_or(0);
+            by_char.entry(c).or_default().extend(tries.into_iter().filter(|x| x.0 > after));
+        }
+    }
+    let mut dirty = false;
+    for (c, mut tries) in by_char {
+        tries.sort_by_key(|x| x.0);
+        tries.dedup_by(|a, b| a.1["id"] == b.1["id"]);
+        for batch in tries.chunks(100) {
+            let vs: Vec<&Value> = batch.iter().map(|b| &b.1).collect();
+            match api.raid_tries(&c, &vs) {
+                Ok(_) => { if let Some(l) = batch.last() { st.sent.insert(format!("{c}#r"), l.0); dirty = true; } }
+                Err(e) => {
+                    if e.to_string().contains("HTTP 403") { st.denied.insert(c.clone()); }
+                    dirs.log(&format!("raid tries upload for {c} failed: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    dirty
+}
+
 /// Upload new runs and trophies of all SavedVariables files. Errors are logged, never returned.
 pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
     let mut by_char: HashMap<String, (Batch, Batch)> = HashMap::new();
@@ -295,6 +360,7 @@ pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
             i += n;
         }
     }
+    if post_tries(api, dirs, wow, st) { dirty = true; }
     if dirty {
         st.save(dirs);
     }
@@ -323,6 +389,32 @@ mod tests {
         }
         for (from, to) in [("\"dur\"] = 900", "\"dur\"] = -1"), ("\"ts\"", "\"xx\""), ("\"Ann Bo\"", "\"A\\tb\""), ("\"flawless\"] = true", "\"flawless\"] = 1"), ("\"SHAMAN\"", "\"\""), ("\"gold\"", "\"platinum\"")] {
             assert!(runs_in(&sv(&GOOD.replace(from, to))).is_empty(), "{to}");
+        }
+    }
+
+
+    #[test]
+    fn raid_tries_go_up_with_meters_only_under_the_podium_consent() {
+        let tries = r#"{ { ["id"] = "ony|Onyxia|9", ["inst"] = "Onyxia's Lair", ["boss"] = "Onyxia", ["start"] = 9, ["dur"] = 180, ["kill"] = false, ["pct"] = 12, ["size"] = 40,
+            ["meters"] = { ["dmg"] = { { ["name"] = "Ann", ["v"] = 900 }, { ["name"] = "Non-guild Mage", ["v"] = 500 } }, ["heal"] = { { ["name"] = "Bo", ["v"] = 70 } } } } }"#;
+        let sv = |podium: bool| format!(r#"TorporSimDB = {{ {} ["chars"] = {{ ["A-B"] = {{ ["raidTries"] = {tries} }} }} }}"#,
+            if podium { r#"["comms"] = { ["consent"] = { ["podium"] = true } },"# } else { "" });
+        let no = tries_in(&sv(false));
+        assert_eq!(no[0].0, "A-B");
+        assert_eq!(no[0].1[0].1, json!({"id":"ony|Onyxia|9","inst":"Onyxia's Lair","boss":"Onyxia","start":9,"dur":180,"kill":false,"pct":12,"size":40}), "no consent: no meters");
+        let yes = tries_in(&sv(true));
+        assert_eq!(yes[0].1[0].1["meters"]["dmg"][1], json!({"name":"Non-guild Mage","v":500}));
+        assert_eq!(yes[0].1[0].1["meters"]["heal"][0]["v"], json!(70));
+        assert!(yes[0].1[0].1["meters"].get("int").is_none(), "empty lists are left out");
+    }
+
+    #[test]
+    fn invalid_raid_tries_are_skipped_not_fatal() {
+        let one = |x: &str| format!(r#"TorporSimDB = {{ ["chars"] = {{ ["A-B"] = {{ ["raidTries"] = {{ {x} }} }} }} }}"#);
+        let good = r#"{ ["id"] = "a", ["inst"] = "I", ["boss"] = "B", ["start"] = 5, ["dur"] = 1, ["kill"] = true, ["pct"] = 0 }"#;
+        assert_eq!(tries_in(&one(good)).len(), 1);
+        for (from, to) in [("[\"pct\"] = 0", "[\"pct\"] = 101"), ("[\"kill\"] = true", "[\"kill\"] = 1"), ("\"B\"", "\"x\\ty\""), ("[\"dur\"] = 1", "[\"dur\"] = -1")] {
+            assert!(tries_in(&one(&good.replace(from, to))).is_empty(), "{to}");
         }
     }
 
