@@ -208,6 +208,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
+        crate::boards::post_boards(api, dirs, wow); // 17D: gold board + emote stats, consents goldboard / emotestats only
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away

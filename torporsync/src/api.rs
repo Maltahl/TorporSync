@@ -238,6 +238,14 @@ impl Api {
     pub fn items(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)
     }
+    /// Gold board / emote stats rows (boards.rs) -> `{"gold":N,"emotes":N,"rejected":N}`.
+    pub fn boards(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/boards").json(body))?.json()?)
+    }
+    /// A board consent turned off (kind "gold" | "emotes"): the server forgets this account's rows of that kind.
+    pub fn boards_forget(&self, kind: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/boards?kind={kind}")))?.json()?)
+    }
     /// Farm sharing turned off in one SavedVariables file: the server forgets that file's loot (src: farms::src_of, hex).
     pub fn farms_forget(&self, src: &str) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/farms?src={src}")))?.json()?)
