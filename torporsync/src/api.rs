@@ -280,6 +280,16 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/playstyle"))?.take(1 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
+    /// My guild dues (dues.rs) -> `{"rule", "periods", "owed", "paid", "balance", "exempt"}`.
+    pub fn treasury_me(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/treasury/me"))?.take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// A treasurer's bank money log deposits (dues.rs) -> `{"stored","rejected"}`.
+    pub fn treasury_bank(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/treasury").json(body))?.json()?)
+    }
     /// The guild's wants (wants.rs) -> `{"at", "wants": {"<itemId>": [{"n", "g"?}]}}`.
     pub fn guild_wants(&self) -> Result<Value> {
         let mut out = vec![];
