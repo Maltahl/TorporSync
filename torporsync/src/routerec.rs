@@ -25,7 +25,7 @@ fn int(v: Option<&lua::Lv>, lo: i64, hi: i64) -> Option<i64> {
 fn text(v: Option<&lua::Lv>, min: usize) -> Option<String> {
     let s = v?.str()?.trim();
     let n = s.chars().count();
-    ((min..=60).contains(&n) && !s.chars().any(|c| c.is_control() || c == '|')).then(|| s.to_string())
+    ((min..=60).contains(&n) && !s.chars().any(|c| c.is_control() || matches!(c, '|' | '<' | '>'))).then(|| s.to_string())
 }
 /// the values of a Lua array, in order, at most `cap`
 fn list(v: Option<&lua::Lv>, cap: usize) -> Vec<&lua::Lv> {
