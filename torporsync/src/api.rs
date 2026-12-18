@@ -102,7 +102,7 @@ pub fn backoff() -> Vec<Duration> {
 
 /// Signed updates kept per fetch and written to Sync.lua; the addon reads as many (Updates.lua IngestSync). The server's whole set,
 /// every kind with 8 market chunks, is 21 (the 4.21 "wbuff" world-buff kind included).
-pub const MAX_UPDATES: usize = 24;
+pub const MAX_UPDATES: usize = 26;
 
 /// `<16 hex>.<base64url>.<base64url>`, <= 16000 chars. Payloads are written into Lua source, so this whitelist is the injection guard.
 pub fn update_ok(p: &str) -> bool {

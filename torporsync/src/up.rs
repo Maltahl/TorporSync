@@ -113,7 +113,7 @@ pub fn activity_in(text: &str, now: u64) -> Vec<Activity> {
         let Some(lua::Lv::Table(items)) = v.get("activityOut") else { continue };
         for (_, e) in items {
             let (Some(who), Some(ty), Some(ts), Some(tx)) = (e.get("who").and_then(|x| x.str()), e.get("type").and_then(|x| x.str()), e.get("ts").and_then(|x| x.num()), e.get("text").and_then(|x| x.str())) else { continue };
-            let ok = (1..=24).contains(&who.chars().count()) && who.chars().all(char::is_alphabetic) && ["lvl", "clear", "prof", "lfg"].contains(&ty) && ts.fract() == 0.0 && ts >= now.saturating_sub(7 * 86400) as f64 && ts <= (now + 300) as f64 && tx.chars().count() <= 80 && !tx.chars().any(char::is_control);
+            let ok = (1..=24).contains(&who.chars().count()) && who.chars().all(char::is_alphabetic) && ["lvl", "clear", "prof", "lfg", "loot", "chal", "cheer"].contains(&ty) && ts.fract() == 0.0 && ts >= now.saturating_sub(7 * 86400) as f64 && ts <= (now + 300) as f64 && tx.chars().count() <= 80 && !tx.chars().any(char::is_control);
             if ok {
                 out.push((who.into(), ty.into(), ts as u64, tx.into()));
             }
@@ -246,5 +246,13 @@ mod tests {
         let many: Vec<Activity> = (0..50).map(|i| ("A".into(), "lvl".into(), i, String::new())).collect();
         let m = activity_merge(many);
         assert!(m.len() == 40 && m[0].2 == 49);
+    }
+
+    #[test]
+    fn guild_news_activity_types_pass() {
+        let now = 1_000_000u64;
+        let items: Vec<String> = ["loot", "chal", "cheer", "del"].iter().map(|ty| format!(r#"{{ ["who"] = "Ann", ["type"] = "{ty}", ["ts"] = {now}, ["text"] = "x" }}"#)).collect();
+        let t = format!("TorporSimDB = {{ [\"activityOut\"] = {{ {} }} }}", items.join(", "));
+        assert_eq!(activity_in(&t, now).iter().map(|g| g.1.as_str()).collect::<Vec<_>>(), vec!["loot", "chal", "cheer"]);
     }
 }

@@ -527,18 +527,18 @@ fn runs_403_skips_that_character_for_the_session() {
 }
 
 #[test]
-fn site_updates_keep_24_so_every_kind_with_8_market_chunks_reaches_the_addon() {
-    // the server's whole set is 20 updates (11 kinds, market, mkt1..mkt8): a 16 cap cut mkt5..mkt8 every time
+fn site_updates_keep_26_so_every_kind_with_8_market_chunks_reaches_the_addon() {
+    // the server's whole set can be 26 updates (17 kinds, market, mkt1..mkt8): a 16 cap cut mkt5..mkt8 every time
     let ups: Vec<String> = (0..30).map(|i| format!("0123456789abcdef.sig{i}.json{i}")).collect();
     let body = serde_json::json!({ "updates": ups.iter().map(|p| serde_json::json!({ "kind": "x", "ts": 1, "payload": p })).collect::<Vec<_>>() }).to_string();
     let m = mock(move |r| if r.1.starts_with("/api/sync/updates") { (200, json(&body)) } else { (404, vec![]) });
     let got = Api::new(&m.base, Some("t".into())).updates().unwrap();
-    assert_eq!(got, ups[..24]);
+    assert_eq!(got, ups[..26]);
     let t = tempfile::tempdir().unwrap();
     fs::create_dir(t.path().join(down::ADDON)).unwrap();
     inbox::write_sync_with(t.path(), &[], Some(&ups)).unwrap();
     let s = fs::read_to_string(t.path().join(down::ADDON).join("Sync.lua")).unwrap();
-    assert!(s.contains("\"0123456789abcdef.sig23.json23\"") && !s.contains("sig24"), "{s}");
+    assert!(s.contains("\"0123456789abcdef.sig25.json25\"") && !s.contains("sig26"), "{s}");
 }
 
 #[test]
