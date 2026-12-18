@@ -11,6 +11,17 @@ Get the binary for your system from the latest [release](../../releases/latest):
 
 TorporSync is not code-signed yet. Windows SmartScreen: More info, then Run anyway. macOS Gatekeeper: right-click, Open.
 
+## Use
+Double-click (or run `torporsync` with no command): it finds WoW, sets up, links this computer to your aggro.torpor.dk account once,
+then keeps running while you play. Other commands:
+- `torporsync sync` / `torporsync sync --now`: one up and down pass right away (what the running program does on its ticks), then exit.
+  Up: your character exports, orders, price and route uploads you said yes to in the addon. Down: the guild board, LFG, updates.
+  The log is `torporsync.log` in TorporSync's data folder.
+- `torporsync status`, `torporsync link`, `torporsync unlink`, `torporsync install`, `torporsync backup`, `torporsync restore`: see `torporsync --help`.
+
+What goes up is always behind the addon's own consent boxes. Dungeon routes (consent "routes"): your finished dungeon runs (floors,
+boss kill times and spots, clicked objects, rares seen) without any player names; turning the box off makes the guild server forget them.
+
 ## Build
 `cd torporsync && cargo build --release` (Rust stable). CI builds all three on every tag `v*` (`.github/workflows/torporsync.yml`).
 

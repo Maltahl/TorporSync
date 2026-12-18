@@ -154,6 +154,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     // the outboxes that ride the same SavedVariables files, as the daemon's ticks do: orders, the softres queue, price deltas
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
+    crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -207,6 +208,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
+        crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
