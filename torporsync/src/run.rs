@@ -155,6 +155,8 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
+    crate::guildbank::post_guildbank(&api, dirs, wow, &mut Default::default());
+    crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -181,6 +183,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let pos = std::cell::RefCell::new(crate::positions::PosState::default());
     let cd = std::cell::RefCell::new(crate::profcd::CdState::default());
     let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
+    let bank = std::cell::RefCell::new(crate::guildbank::Sent::new());
     let go = |p: &Path| {
         let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
         // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua
@@ -211,9 +214,11 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
+        crate::errors::post_errors(api, dirs, wow); // GLD-04: consent "errors" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
+        crate::guildbank::post_guildbank(api, dirs, wow, &mut bank.borrow_mut()); // GLD-03: consent "bankchar" only
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };
