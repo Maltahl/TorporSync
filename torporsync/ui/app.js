@@ -110,6 +110,7 @@ async function vStatus(main) {
       kids.push(h("div", { class: "card" }, h("h3", { text: "Getting started" }), h("ol", { class: "steps" },
         step(hasWow, "Game folder", "folder"), step(s.linked, "Link this computer", "account"), step(s.running, "Running", null))));
     }
+    if (s.restart_needed) kids.push(h("div", { class: "card rail bad" }, h("p", { class: "state", text: "Restart TorporSync" }), h("p", { text: "You linked a different account while TorporSync was running. Close TorporSync and open it again so syncing uses the new link." })));
     kids.push(h("div", { class: "card rail " + kind },
       h("p", { class: "state", role: "status", "aria-live": "polite", text: state }),
       h("dl", { class: "rows" },

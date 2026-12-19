@@ -164,6 +164,17 @@ pub fn redact(line: &str) -> String {
     out
 }
 
+pub struct Scrubber(Vec<String>);
+impl Scrubber {
+    pub fn apply(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for s in &self.0 {
+            out = out.replace(s.as_str(), "[hidden]");
+        }
+        redact(&out)
+    }
+}
+
 // ---------------------------------------------------------------- launch file / single instance
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -270,6 +281,7 @@ pub struct Ui {
     hooks: Hooks,
     busy: AtomicBool,
     started: AtomicBool,
+    restart_needed: AtomicBool, // the running sync threads hold the old token: a new link needs a restart
     link: Mutex<Option<LinkState>>,
     update_cache: Mutex<Option<(u64, Value)>>,
     server: Mutex<Option<tiny_http::Server>>,
@@ -287,7 +299,7 @@ impl Ui {
         let port = addr.port();
         Ok(Arc::new(Ui {
             dirs, port, addr, secret: rand_hex(32), codes: Mutex::new(vec![]), sessions: Mutex::new(vec![]), clock, hooks,
-            busy: AtomicBool::new(false), started: AtomicBool::new(false), link: Mutex::new(None), update_cache: Mutex::new(None),
+            busy: AtomicBool::new(false), started: AtomicBool::new(false), restart_needed: AtomicBool::new(false), link: Mutex::new(None), update_cache: Mutex::new(None),
             server: Mutex::new(Some(server)),
         }))
     }
@@ -434,6 +446,26 @@ impl Ui {
         }
     }
 
+    /// `redact` plus the exact secrets this computer holds (token, ntfy topic, webhook), whatever they look like.
+    fn scrubber(&self) -> Scrubber {
+        let cfg = self.cfg();
+        let mut secrets: Vec<String> = self.dirs.token_get().into_iter().collect();
+        for s in [cfg.ntfy_topic, cfg.discord_webhook].into_iter().flatten() {
+            secrets.extend(s.rsplit('/').filter(|p| !p.is_empty()).take(2).map(String::from));
+            secrets.push(s);
+        }
+        secrets.retain(|s| s.len() >= 4);
+        Scrubber(secrets)
+    }
+    fn scrub(&self, line: &str) -> String {
+        self.scrubber().apply(line)
+    }
+
+    fn clean_run(&self, mut r: config::LastRun) -> config::LastRun {
+        r.err = r.err.map(|e| self.scrub(&e));
+        r
+    }
+
     fn cfg(&self) -> Config {
         self.dirs.load()
     }
@@ -526,6 +558,7 @@ impl Ui {
             ("POST", "/api/unlink") => {
                 let revoked = self.dirs.token_get().is_none_or(|_| self.site_api().unlink().is_ok());
                 self.dirs.token_clear();
+                self.restart_needed.store(self.started.load(Ordering::SeqCst), Ordering::SeqCst);
                 self.update_cache.lock().unwrap_or_else(|e| e.into_inner()).take();
                 Resp::ok(json!({ "ok": true, "revoked": revoked }))
             }
@@ -539,6 +572,7 @@ impl Ui {
                     if self.dirs.token_get().is_some() {
                         let _ = self.site_api().unlink();
                         self.dirs.token_clear();
+                        self.restart_needed.store(self.started.load(Ordering::SeqCst), Ordering::SeqCst);
                     }
                     c.api = Some(api.clone());
                     self.dirs.save(&c).map_err(|e| Resp::err(500, &e.to_string()))?;
@@ -605,7 +639,7 @@ impl Ui {
                     }
                     Err(e) => {
                         status::down_err(&self.dirs, &format!("guild addon: {e}"));
-                        Resp::err(502, &redact(&format!("The guild addon update failed: {e}")))
+                        Resp::err(502, &self.scrub(&format!("The guild addon update failed: {e}")))
                     }
                 }
             }
@@ -613,7 +647,7 @@ impl Ui {
                 if self.dirs.token_get().is_none() {
                     return Err(bad("Link this computer first."));
                 }
-                let exe = selfupdate::update_now(&self.site_api(), env!("CARGO_PKG_VERSION")).map_err(|e| Resp::err(502, &redact(&format!("The update failed, TorporSync is unchanged: {e:#}"))))?;
+                let exe = selfupdate::update_now(&self.site_api(), env!("CARGO_PKG_VERSION")).map_err(|e| Resp::err(502, &self.scrub(&format!("The update failed, TorporSync is unchanged: {e:#}"))))?;
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(600));
                     selfupdate::restart(&exe);
@@ -622,7 +656,7 @@ impl Ui {
             }
             ("POST", "/api/shortcut") => match shortcut::create() {
                 Ok(p) => Resp::ok(json!({ "ok": true, "path": p.display().to_string() })),
-                Err(e) => Resp::err(500, &redact(&format!("Could not make the shortcut: {e}"))),
+                Err(e) => Resp::err(500, &self.scrub(&format!("Could not make the shortcut: {e}"))),
             },
             _ => Resp::err(404, "Not found."),
         })
@@ -631,6 +665,7 @@ impl Ui {
     fn status_json(&self) -> Value {
         let (cfg, st) = (self.cfg(), self.dirs.load_state());
         let (running, _up_next, down_next, errors) = status::snapshot();
+        let sc = self.scrubber();
         let now = secs();
         let wow = cfg.wow.as_ref().map(|p| {
             let (_, problems) = discover::validate_with(p, None, false);
@@ -642,14 +677,15 @@ impl Ui {
             "version": env!("CARGO_PKG_VERSION"),
             "running": running,
             "sync_busy": self.busy.load(Ordering::SeqCst),
+            "restart_needed": self.restart_needed.load(Ordering::SeqCst) && self.dirs.token_get().is_some(),
             "wow": wow,
             "linked": tok.is_some(),
             "account": { "name": Value::Null, "token_hint": hint },
             "site": self.dirs.api(),
-            "last_up": st.last_up.map(clean_run), "last_down": st.last_down.map(clean_run),
+            "last_up": st.last_up.map(|r| self.clean_run(r)), "last_down": st.last_down.map(|r| self.clean_run(r)),
             "next_up_in": Value::Null,
             "next_down_in": down_next.map(|t| t.saturating_sub(now)),
-            "errors": errors.iter().map(|(at, m)| json!({ "at": at, "msg": redact(m) })).collect::<Vec<_>>(),
+            "errors": errors.iter().map(|(at, m)| json!({ "at": at, "msg": sc.apply(m) })).collect::<Vec<_>>(),
             "guild_build": cfg.guild_build,
             "voice": crate::voice::configured(&cfg),
             "phone": cfg.ntfy_topic.is_some() || cfg.discord_webhook.is_some(),
@@ -685,7 +721,7 @@ impl Ui {
                 *l = None;
                 drop(l);
                 if let Err(e) = self.dirs.token_set(&tok) {
-                    return json!({ "state": "error", "msg": redact(&format!("Linked, but the token could not be saved: {e}")) });
+                    return json!({ "state": "error", "msg": self.scrub(&format!("Linked, but the token could not be saved: {e}")) });
                 }
                 self.dirs.log("linked");
                 self.maybe_start();
@@ -693,7 +729,7 @@ impl Ui {
             }
             Err(e) => {
                 *l = None;
-                json!({ "state": "error", "msg": redact(&e.to_string()) })
+                json!({ "state": "error", "msg": self.scrub(&e.to_string()) })
             }
         }
     }
@@ -735,6 +771,7 @@ impl Ui {
 
     fn chars_json(&self) -> Value {
         let (cfg, st) = (self.cfg(), self.dirs.load_state());
+        let sc = self.scrubber();
         let mut rows: std::collections::BTreeMap<String, String> = Default::default(); // key -> account label
         if let Some(w) = self.wow() {
             let accs = self.accounts();
@@ -753,18 +790,19 @@ impl Ui {
         Value::Array(rows.into_iter().map(|(key, label)| {
             let (name, realm) = key.split_once('-').unwrap_or((&key, ""));
             let last = st.char_ups.get(&key);
-            json!({ "name": name, "realm": realm, "account_label": label, "last_at": last.map(|l| l.at), "ok": last.map(|l| l.ok), "err": last.and_then(|l| l.err.as_deref().map(redact)), "skip": cfg.skip_chars.contains(&key) })
+            json!({ "name": name, "realm": realm, "account_label": label, "last_at": last.map(|l| l.at), "ok": last.map(|l| l.ok), "err": last.and_then(|l| l.err.as_deref().map(|e| sc.apply(e))), "skip": cfg.skip_chars.contains(&key) })
         }).collect())
     }
 
     fn log_json(&self, n: usize, q: &str) -> Value {
         let text = std::fs::read_to_string(self.dirs.data.join("torporsync.log")).unwrap_or_default();
+        let sc = self.scrubber();
         let q = q.to_lowercase();
         let lines: Vec<Value> = text
             .lines()
             .map(|l| {
                 let (at, msg) = l.split_once(' ').map_or((0, l), |(a, m)| (a.parse().unwrap_or(0), m));
-                (at, redact(msg))
+                (at, sc.apply(msg))
             })
             .filter(|(_, m)| q.is_empty() || m.to_lowercase().contains(&q))
             .collect::<Vec<_>>()
@@ -796,22 +834,17 @@ impl Ui {
                     let url = latest.as_ref().map(|v| format!("https://github.com/Maltahl/TorporSync/releases/tag/v{v}"));
                     json!({ "current": env!("CARGO_PKG_VERSION"), "latest": latest, "notes_url": url, "can_install": a.is_ok(), "err": a.err() })
                 }
-                Err(e) => json!({ "current": env!("CARGO_PKG_VERSION"), "latest": Value::Null, "notes_url": Value::Null, "can_install": false, "err": redact(&format!("{e:#}")) }),
+                Err(e) => json!({ "current": env!("CARGO_PKG_VERSION"), "latest": Value::Null, "notes_url": Value::Null, "can_install": false, "err": self.scrub(&format!("{e:#}")) }),
             };
             guild_v = match api.guild_version() {
                 Ok(b) => json!({ "current": cfg.guild_build, "latest": b, "err": Value::Null }),
-                Err(e) => json!({ "current": cfg.guild_build, "latest": Value::Null, "err": redact(&e.to_string()) }),
+                Err(e) => json!({ "current": cfg.guild_build, "latest": Value::Null, "err": self.scrub(&e.to_string()) }),
             };
         }
         let v = json!({ "self": self_v, "guild": guild_v });
         *self.update_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, v.clone()));
         v
     }
-}
-
-fn clean_run(mut r: config::LastRun) -> config::LastRun {
-    r.err = r.err.map(|e| redact(&e));
-    r
 }
 
 pub fn site_ok(s: &str) -> bool {

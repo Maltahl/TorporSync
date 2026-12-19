@@ -104,6 +104,10 @@ impl T {
     }
 }
 
+fn enc(p: &str) -> String {
+    p.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn wow_tree(root: &Path, flavour: &str) -> std::path::PathBuf {
     let f = root.join("World of Warcraft").join(flavour);
     fs::create_dir_all(f.join("Interface/AddOns")).unwrap();
@@ -238,6 +242,7 @@ fn the_token_and_log_secrets_never_leave() {
     t.dirs.save(&c).unwrap();
     t.dirs.log(&format!("up-sync failed: HTTP 401 Bearer {MARKER}"));
     t.dirs.log("webhook https://discord.com/api/webhooks/1234567/WEBHOOKSECRETvalue gone");
+    t.dirs.log("phone alert: could not reach https://ntfy.sh/NTFYTOPICSECRETvalue123");
     torporsync::status::up_err(&t.dirs, &format!("boom token={MARKER}"));
     let s = login(&t);
     let mut seen = String::new();
@@ -267,7 +272,7 @@ fn folder_browser_lists_directories_only_and_refuses_network_paths() {
     fs::create_dir_all(root.join("beta")).unwrap();
     fs::create_dir_all(root.join("Alpha")).unwrap();
     fs::write(root.join("secret.txt"), "x").unwrap();
-    let r = t.get(&s, &format!("/api/fs/list?path={}", root.display()));
+    let r = t.get(&s, &format!("/api/fs/list?path={}", enc(&root.display().to_string())));
     assert_eq!(r.status, 200);
     let j = r.json();
     assert_eq!(j["dirs"], serde_json::json!(["Alpha", "beta"]));
@@ -276,7 +281,7 @@ fn folder_browser_lists_directories_only_and_refuses_network_paths() {
     for bad in ["\\\\host\\share", "//host/share", "%5C%5Chost%5Cshare", "relative/dir"] {
         assert_eq!(t.get(&s, &format!("/api/fs/list?path={bad}")).status, 400, "{bad}");
     }
-    assert_eq!(t.get(&s, "/api/fs/list?path=/definitely/not/here").status, 404);
+    assert_eq!(t.get(&s, &format!("/api/fs/list?path={}", enc(&root.join("not-here").display().to_string()))).status, 404);
     assert!(t.get(&s, "/api/fs/list").json()["path"].is_string(), "empty path = home");
     assert_eq!(t.post(&s, "/api/wow", serde_json::json!({ "path": "\\\\host\\share" })).status, 400);
     assert_eq!(t.post(&s, "/api/open", serde_json::json!({ "target": "/etc" })).status, 400, "fixed targets only");
@@ -397,6 +402,13 @@ fn link_flow_saves_the_token_and_starts_syncing() {
     assert_eq!(t.dirs.token_get().as_deref(), Some("tsy_newtoken"));
     assert_eq!(t.started.lock().unwrap().len(), 1);
     assert_eq!(t.get(&s, "/api/status").json()["account"]["token_hint"], "...oken");
+    // unlink while the sync threads run: linking again needs a restart (they hold the old token), and the page is told
+    assert_eq!(t.get(&s, "/api/status").json()["restart_needed"], false);
+    assert_eq!(t.post(&s, "/api/unlink", serde_json::json!({})).status, 200);
+    assert!(t.dirs.token_get().is_none());
+    t.post(&s, "/api/link/start", serde_json::json!({}));
+    t.get(&s, "/api/link/poll");
+    assert_eq!(t.get(&s, "/api/status").json()["restart_needed"], true);
 }
 
 #[test]
