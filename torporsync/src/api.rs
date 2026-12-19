@@ -258,9 +258,31 @@ impl Api {
     pub fn errors_forget(&self) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/errors"))?.json()?)
     }
+    /// SOC-09: the shared player ratings of one account (ratings.rs, consent "ratings") -> `{"stored","rejected"}`.
+    pub fn ratings(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/ratings").json(body))?.json()?)
+    }
+    /// Rating sharing turned off: the server forgets this account's ratings.
+    pub fn ratings_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/ratings"))?.json()?)
+    }
+    /// The guild's rating totals (ratings.rs) -> `{"at","ratings":{"<realm>/<first surname>":{"up","down","raters","score","tags"}}}`.
+    pub fn ratings_aggregate(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/ratings/aggregate"))?.take(4 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
     /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
     pub fn items(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/items").json(body).timeout(Duration::from_secs(120)))?.json()?)
+    }
+    /// Gold board / emote stats rows (boards.rs) -> `{"gold":N,"emotes":N,"rejected":N}`.
+    pub fn boards(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/boards").json(body))?.json()?)
+    }
+    /// A board consent turned off (kind "gold" | "emotes"): the server forgets this account's rows of that kind.
+    pub fn boards_forget(&self, kind: &str) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/boards?kind={kind}")))?.json()?)
     }
     /// Farm sharing turned off in one SavedVariables file: the server forgets that file's loot (src: farms::src_of, hex).
     pub fn farms_forget(&self, src: &str) -> Result<Value> {
@@ -296,6 +318,16 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/playstyle"))?.take(1 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
+    /// My guild dues (dues.rs) -> `{"rule", "periods", "owed", "paid", "balance", "exempt"}`.
+    pub fn treasury_me(&self) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/treasury/me"))?.take(1 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// A treasurer's bank money log deposits (dues.rs) -> `{"stored","rejected"}`.
+    pub fn treasury_bank(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/treasury").json(body))?.json()?)
+    }
     /// The guild's wants (wants.rs) -> `{"at", "wants": {"<itemId>": [{"n", "g"?}]}}`.
     pub fn guild_wants(&self) -> Result<Value> {
         let mut out = vec![];
@@ -319,6 +351,14 @@ impl Api {
     /// Live in-game LFG posts (lfg.rs) -> `{"stored": N}`.
     pub fn lfg_post(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/lfg").json(body))?.json()?)
+    }
+    /// Own PvP list entries (pvplists.rs) -> `{"stored": N}`.
+    pub fn pvplists_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/pvplists").json(body))?.json()?)
+    }
+    /// Consent "pvplists" withdrawn: the server forgets this account's entries.
+    pub fn pvplists_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/pvplists"))?.json()?)
     }
     /// Consent "lfg" withdrawn: the server forgets this account's live LFG posts.
     pub fn lfg_forget(&self) -> Result<Value> {

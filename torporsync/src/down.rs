@@ -120,7 +120,9 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
     inbox::write_sync(addons, &[])?; // the replace dropped the syncer flag file
     if let Err(e) = crate::prices::restore(dirs, addons) { dirs.log(&format!("price master restore: {e}")) } // and the price master (next 6-hourly fetch retries)
     if let Err(e) = crate::wants::restore(dirs, addons) { dirs.log(&format!("guild wants restore: {e}")) } // and the guild's wants
+    if let Err(e) = crate::dues::restore(dirs, addons) { dirs.log(&format!("guild dues restore: {e}")) } // and my dues (17E)
     if let Err(e) = crate::lfg::restore(dirs, addons) { dirs.log(&format!("guild lfg restore: {e}")) } // and the downloaded guild LFG cards
+    if let Err(e) = crate::ratings::restore(dirs, addons) { dirs.log(&format!("guild ratings restore: {e}")) } // and the guild's rating totals
     cfg.guild_build = Some(build);
     dirs.save(&cfg)?;
     Ok(true)
