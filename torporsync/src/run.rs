@@ -155,6 +155,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
+    crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -212,6 +213,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
+        crate::pvplists::post_pvplists(api, dirs, wow); // 14D: own PvP list entries, consent "pvplists" only
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };

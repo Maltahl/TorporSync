@@ -288,6 +288,14 @@ impl Api {
     pub fn lfg_post(&self, body: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/lfg").json(body))?.json()?)
     }
+    /// Own PvP list entries (pvplists.rs) -> `{"stored": N}`.
+    pub fn pvplists_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/pvplists").json(body))?.json()?)
+    }
+    /// Consent "pvplists" withdrawn: the server forgets this account's entries.
+    pub fn pvplists_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/pvplists"))?.json()?)
+    }
     /// Consent "lfg" withdrawn: the server forgets this account's live LFG posts.
     pub fn lfg_forget(&self) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/lfg"))?.json()?)
