@@ -1,9 +1,11 @@
 pub mod alerts;
 pub mod api;
 pub mod backup;
+pub mod boards;
 pub mod config;
 pub mod discover;
 pub mod down;
+pub mod dues;
 pub mod farms;
 pub mod fsx;
 pub mod imports;
