@@ -1,8 +1,11 @@
 # TorporSync
 
-Companion for TorporSim and aggro.torpor.dk. `torporsync link | run | status | install | unlink | backup | restore`, `--wow <folder>` to override discovery.
+Companion for TorporSim and aggro.torpor.dk. `torporsync ui | update | link | run | status | install | unlink | backup | restore`, `--wow <folder>` to override discovery.
 Protocol: docs/plans/2026-12-07-sync-protocol.md, section "TorporSync". Build: `cargo build --release` (Linux needs libdbus-1-dev).
 Idea of the inbox addons credits Forever AI Companion (MIT, github.com/lucasmenares/forever-ai-companion); no code ported.
+
+## The window (`torporsync ui`, also what a double-click opens)
+A local page on `127.0.0.1` (random port, never a network address) served by this program: Status, Game folder (detected installs incl. Wine/Proton/Heroic/CrossOver prefixes + a folder browser), Account, Privacy, Characters, Log, Updates. Security: a one-use launch code opens a session cookie, every change needs a CSRF header, the Host must be exactly `127.0.0.1:<port>`, a strict Content-Security-Policy is on every answer, and the sync token, ntfy topic and webhook never reach the page (the log view hides anything that looks like a secret). `torporsync ui --no-browser` prints `UI <url>` instead of opening a browser; `--headless-check` starts the server, fetches its pages over loopback and exits 0 (CI). `torporsync ui --shortcut` makes a launcher (Linux .desktop, Windows Start menu .lnk, macOS ~/Applications/TorporSync.app).
 
 ## How questions arrive
 `/john` in the game draws a strip of black/white cells at the top of the screen and takes a screenshot; `torporsync run` watches `<wow>/Screenshots`, decodes the strip, sends the question and deletes that screenshot (screenshots without a strip are never touched). Format: protocol doc section 6.

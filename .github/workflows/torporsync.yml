@@ -37,6 +37,11 @@ jobs:
         with: { workspaces: torporsync }
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Window smoke (starts the server, fetches /open/<code> + /api/status over loopback)
+        env:
+          TORPORSYNC_HOME: ${{ runner.temp }}/ts-smoke
+          TORPORSYNC_NO_KEYRING: "1"
+        run: cargo run -q -- ui --headless-check
       - name: Build
         run: |
           mkdir -p dist
@@ -58,3 +63,29 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: torporsync/dist/${{ matrix.asset }}
+  ui-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux deps (Secret Service keychain)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: torporsync }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm i -g playwright-core
+      - run: npx -y playwright install --with-deps chromium
+      - run: cargo build
+      - name: Window in headless Chromium (1280 and 360 px, keyboard, contrast, flows)
+        env:
+          TS_UI_BROWSER: "1"
+          EVIDENCE_DIR: ${{ runner.temp }}/ui-shots
+        run: |
+          export CHROME_PATH="$(node -e 'const p=require(require("child_process").execSync("npm root -g").toString().trim()+"/playwright-core");console.log(p.chromium.executablePath())')"
+          node --test tests/ui/ui.browser.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: torporsync-ui-screens
+          path: ${{ runner.temp }}/ui-shots
