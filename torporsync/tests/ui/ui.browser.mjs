@@ -92,7 +92,9 @@ const CONTRAST = () => {
 
 test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN) ? "set TS_UI_BROWSER=1 with playwright-core, Chromium and a built target/debug/torporsync" : false, timeout: 300000 }, async () => {
   mkdirSync(OUT, { recursive: true });
-  const tmp = mkdtempSync(join(homedir(), ".cache/claude-tmp/tsui-"));
+  const root = join(homedir(), ".cache/claude-tmp"); // scratch lives under the home cache, never /tmp
+  mkdirSync(root, { recursive: true });
+  const tmp = mkdtempSync(join(root, "tsui-"));
   const home = join(tmp, "home");
   mkdirSync(home, { recursive: true });
   const wowA = fakeWow(tmp, join(tmp, "wp/drive_c/Program Files (x86)")), wowB = fakeWow(tmp, join(home, ".wine/drive_c/Program Files"));
