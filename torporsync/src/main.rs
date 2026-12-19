@@ -9,6 +9,9 @@ struct Cli {
     /// WoW folder (the install root or the _forever_ folder); remembered
     #[arg(long, global = true)]
     wow: Option<PathBuf>,
+    /// Old console-only flow: no window (headless boxes, scripts); with `run`, no window server either
+    #[arg(long, global = true)]
+    no_ui: bool,
     /// No command = do everything: find WoW, set up, link when needed, then run
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -18,6 +21,20 @@ struct Cli {
 enum Cmd {
     /// Link this computer to your aggro.torpor.dk account
     Link,
+    /// Open the TorporSync window (starts it when it is not running yet)
+    Ui {
+        /// Print `UI <url>` instead of opening a browser (tests, headless boxes)
+        #[arg(long)]
+        no_browser: bool,
+        /// Start the window server, fetch its pages over loopback and exit 0 (CI smoke check)
+        #[arg(long)]
+        headless_check: bool,
+        /// Make a launcher (Start menu / applications menu / ~/Applications) that opens the window, then exit
+        #[arg(long)]
+        shortcut: bool,
+    },
+    /// Download and install the newest TorporSync (asks the site, checks size and sha256)
+    Update,
     /// Sync up/down and bridge John until stopped
     Run,
     /// Lay down the inbox addons (TorporSim_Inbox01..60)
@@ -122,6 +139,15 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let dirs = Dirs::system()?;
     let Some(cmd) = cli.cmd else {
+        if !cli.no_ui {
+            // double-click: the window; the console keeps one line per step
+            if let Err(e) = torporsync::ui::run_ui(dirs.clone(), cli.wow.clone(), torporsync::ui::Opts { no_browser: false, headless_check: false }) {
+                println!("\nSomething did not work: {e}");
+                println!("The log is {}", dirs.data.join("torporsync.log").display());
+            }
+            pause("\nPress Enter to close this window.");
+            return Ok(());
+        }
         if let Err(e) = guided(&dirs, &cli.wow) {
             println!("\nSomething did not work: {e}");
             println!("What to do: check your internet connection and that the game is installed, then start TorporSync again. The log is {}", dirs.data.join("torporsync.log").display());
@@ -131,7 +157,40 @@ fn main() -> Result<()> {
     };
     match cmd {
         Cmd::Link => run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, Duration::from_secs(2)),
-        Cmd::Run => run::run(dirs.clone(), wow(&dirs, &cli.wow)?),
+        Cmd::Ui { no_browser, headless_check, shortcut } => {
+            if shortcut {
+                println!("Shortcut made: {}", torporsync::shortcut::create()?.display());
+                return Ok(());
+            }
+            torporsync::ui::run_ui(dirs.clone(), cli.wow.clone(), torporsync::ui::Opts { no_browser, headless_check })
+        }
+        Cmd::Update => {
+            let Some(t) = dirs.token_get() else { bail!("not linked: run `torporsync link` first") };
+            let api = Api::new(&dirs.api(), Some(t));
+            let rel = torporsync::selfupdate::fetch_release(&api)?;
+            match torporsync::selfupdate::plan(&rel, env!("CARGO_PKG_VERSION")) {
+                (_, Err(why)) => println!("{why}"),
+                (Some(v), Ok(a)) => {
+                    println!("Downloading TorporSync {v} ...");
+                    let exe = torporsync::selfupdate::install(&torporsync::selfupdate::download(&a)?, &std::env::current_exe()?)?;
+                    println!("Updated to {v}.");
+                    let _ = exe;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        Cmd::Run => {
+            let w = wow(&dirs, &cli.wow)?;
+            if let Some(info) = torporsync::ui::live_instance(&dirs) {
+                println!("TorporSync is already running (window on port {}); not starting a second one.", info.port);
+                return Ok(());
+            }
+            if !cli.no_ui && let Err(e) = torporsync::ui::spawn_for_run(&dirs) {
+                println!("(the window server did not start: {e})");
+            }
+            run::run(dirs.clone(), w)
+        }
         Cmd::Sync { now } => {
             if !now { println!("No --now given: syncing now anyway."); }
             run::sync_once(&dirs, &wow(&dirs, &cli.wow)?)

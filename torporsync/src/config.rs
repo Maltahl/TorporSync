@@ -23,6 +23,33 @@ pub struct Config {
     pub ntfy_topic: Option<String>,
     #[serde(default)]
     pub discord_webhook: Option<String>,
+    /// TorporSync UI "Pause on this computer": upload kinds (consent kinds) this computer does not upload; nothing already on the site is deleted
+    #[serde(default)]
+    pub upload_veto: Vec<String>,
+    /// TorporSync UI Characters screen: "Name-Realm" of characters whose export is not uploaded
+    #[serde(default)]
+    pub skip_chars: Vec<String>,
+}
+
+/// The kinds a TorporSync module uploads under (consent kinds); the UI's Privacy screen offers a pause switch for each.
+pub const UPLOAD_KINDS: [&str; 8] = ["prices", "farms", "trail", "lfg", "personal", "routes", "ratings", "pvplists"];
+
+/// true when the player paused this upload kind on this computer (the module then skips its whole pass)
+pub fn vetoed(cfg: &Config, kind: &str) -> bool {
+    cfg.upload_veto.iter().any(|k| k == kind)
+}
+
+/// Result of the last up or down pass (shown on the UI Status screen, so it is right after a restart).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct LastRun {
+    pub at: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub n: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -54,6 +81,12 @@ pub struct State {
     pub sr_done: std::collections::HashMap<String, f64>, // softres.rs: code -> the `at` whose upload completed or was dropped for good; a queue entry with that `at` or older is never uploaded again (WoW overwrites the SavedVariables file on /reload, so the file cannot remember)
     #[serde(default)]
     pub sr_forgotten: std::collections::HashMap<String, f64>, // softres.rs: code ("*" = all own uploads) -> the `at` of the srForget entry ("/tsroll clear") whose DELETE went through
+    #[serde(default)]
+    pub last_up: Option<LastRun>, // status.rs: the last up pass
+    #[serde(default)]
+    pub last_down: Option<LastRun>, // status.rs: the last guild addon check
+    #[serde(default)]
+    pub char_ups: std::collections::HashMap<String, LastRun>, // up.rs: per "Name-Realm" the last export upload (UI Characters screen)
 }
 
 /// Read schedule of one question (from its strip): the addon reads slot `ib` at game time `ts` + reads[0] s, and so on.

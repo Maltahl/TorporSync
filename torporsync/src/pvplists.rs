@@ -89,6 +89,7 @@ pub fn said_no(text_: &str) -> bool {
 
 /// Up-sync (or forget on withdrawal) across account `TorporSim.lua` files.
 pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "pvplists") { return; } // UI "Pause on this computer"
     let acct = wow.join("WTF").join("Account");
     let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter()
         .filter(|p| p.ancestors().nth(3) == Some(acct.as_path()))

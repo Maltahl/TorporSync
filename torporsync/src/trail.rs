@@ -126,6 +126,7 @@ fn scan(file: &[(String, lua::Lv)]) -> Option<Vec<Chunk>> {
 
 /// Upload new/grown chunks of all SavedVariables files. Errors are logged, never returned.
 pub fn post_trail(api: &Api, dirs: &Dirs, wow: &Path, st: &mut TrailState) {
+    if crate::config::vetoed(&dirs.load(), "trail") { return; } // UI "Pause on this computer"
     let mut by_char: Vec<(String, Vec<Item>)> = vec![];
     let mut events: Vec<(String, String, Vec<Value>)> = vec![];
     let mut alive = HashSet::new();

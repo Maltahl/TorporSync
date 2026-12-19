@@ -114,6 +114,7 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 /// Send each consenting file's staged runs when they changed; forget on the server when consent was withdrawn (or never given),
 /// once per withdrawal. Errors are logged and tried again on the next pass.
 pub fn post_routes(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "routes") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Some((yes, runs)) = read(&text) else { continue };

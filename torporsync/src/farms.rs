@@ -98,6 +98,7 @@ pub fn src_of(p: &Path) -> String {
 }
 /// Send each consenting file's snapshot when it changed; forget on the server when consent was withdrawn after sharing. Errors are logged.
 pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "farms") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Some((yes, mobs)) = read(&text) else { continue };
