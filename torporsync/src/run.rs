@@ -130,6 +130,28 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
         }));
     }
     {
+        // the guild's rating totals (consent "ratings"): at start, then every hour; the addon reads them at the next /reload
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::ratings::sync(&api, &dirs, &addons(&wow), &wow) {
+                Ok(n) => dirs.log(&format!("guild ratings: {n} bytes")),
+                Err(e) => dirs.log(&format!("guild ratings: {e}")),
+            }
+            thread::sleep(Duration::from_secs(3600));
+        }));
+    }
+    {
+        // my dues (17E): at start, then every hour; the addon's Guild > Bank "Dues" line reads them at the next /reload
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || loop {
+            match crate::dues::sync(&api, &dirs, &addons(&wow)) {
+                Ok(n) => dirs.log(&format!("guild dues: {n} bytes")),
+                Err(e) => dirs.log(&format!("guild dues: {e}")),
+            }
+            thread::sleep(Duration::from_secs(3600));
+        }));
+    }
+    {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
         hs.push(thread::spawn(move || answer_loop(&api, &dirs, &wow, 25)));
     }
@@ -156,6 +178,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
     crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
+    crate::ratings::post_ratings(&api, dirs, wow); // SOC-09: consent "ratings" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
     dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
@@ -209,7 +232,10 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
+        crate::dues::post_bank(api, dirs, wow); // 17E: a treasurer's bank log, consent duesbank only
+        crate::boards::post_boards(api, dirs, wow); // 17D: gold board + emote stats, consents goldboard / emotestats only
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
+        crate::ratings::post_ratings(api, dirs, wow); // SOC-09: shared player ratings, consent "ratings" only
         if crate::lfg::post_lfg(api, dirs, wow) {
             let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
         }
