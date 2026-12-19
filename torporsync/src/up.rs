@@ -178,6 +178,7 @@ pub fn activity_merge(mut all: Vec<Activity>) -> Vec<Activity> {
 
 /// Post the activity of all SavedVariables files unless it is what `last` says was posted already. Errors are logged, never returned.
 pub fn post_activity(api: &Api, dirs: &Dirs, wow: &Path, last: &mut Option<u64>) {
+    if crate::config::vetoed(&dirs.load(), "activity") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let all = saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()).flat_map(|t| activity_in(&t, now)).collect();
     let items = activity_merge(all);

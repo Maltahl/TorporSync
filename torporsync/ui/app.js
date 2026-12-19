@@ -282,10 +282,13 @@ async function vChars(main) {
     }));
   };
   draw();
-  const sortBtn = (id, text) => h("button", { type: "button", text, onclick: () => { charSort = id; draw(); } });
+  const sortBtns = [];
+  const sortBtn = (id, text) => { const b = h("button", { type: "button", text, "aria-pressed": String(charSort === id), onclick: () => { charSort = id; draw(); markSort(); } }); sortBtns.push([id, text, b]); return b; };
+  const markSort = () => sortBtns.forEach(([id, text, b]) => { b.setAttribute("aria-pressed", String(charSort === id)); b.textContent = text + (charSort === id ? (id === "name" ? " \u25B2" : " \u25BC") : ""); });
   main.replaceChildren(h("h2", { text: "Characters" }), rows.length ? h("div", { class: "card scroll" }, h("table", { class: "table" },
     h("thead", {}, h("tr", {}, h("th", {}, sortBtn("name", "Name")), h("th", { text: "Realm" }), h("th", { text: "WoW account" }), h("th", {}, sortBtn("last", "Last upload")), h("th", { text: "Result" }), h("th", { text: "Upload" }))), body))
     : h("div", { class: "card" }, h("p", { class: "muted", text: "No characters yet: log in to a character and /reload" })));
+  markSort();
 }
 
 // ---------------------------------------------------------------- Log
@@ -316,6 +319,7 @@ async function vLog(main) {
 
 async function vUpdates(main) {
   const u = await get("/api/update");
+  const newest = !u.self.latest || u.self.latest === u.self.current;
   const selfBtn = h("button", { class: "btn primary", type: "button", disabled: !u.self.can_install, text: "Install update", onclick: async () => {
     selfBtn.disabled = true;
     try { await api("POST", "/api/update/self"); toast("Restarting TorporSync..."); setTimeout(() => location.reload(), 4000); } catch (e) { fail(e); selfBtn.disabled = false; }
@@ -328,7 +332,9 @@ async function vUpdates(main) {
     h("div", { class: "card" }, h("h3", { text: "TorporSync" }), h("dl", { class: "rows" },
       h("dt", { text: "Installed" }), h("dd", { class: "mono", text: u.self.current }), h("dt", { text: "Newest" }), h("dd", { class: "mono", text: u.self.latest || "unknown" })),
       u.self.notes_url && u.self.latest ? h("p", {}, h("a", { href: u.self.notes_url, target: "_blank", rel: "noopener noreferrer", text: "Release notes" })) : null,
-      h("div", { class: "actions" }, selfBtn), u.self.err ? h("p", { class: "hint", text: u.self.err }) : null),
+      newest ? h("p", { class: "hint", text: u.self.latest ? "You have the newest version." : "The newest version is not known yet." })
+        : u.self.can_install ? h("div", { class: "actions" }, selfBtn)
+        : h("p", { class: "hint" }, "Update by hand: ", u.self.notes_url ? h("a", { href: u.self.notes_url, target: "_blank", rel: "noopener noreferrer", text: "download from the release notes" }) : "download the new version from the site", "."), u.self.err ? h("p", { class: "hint", text: u.self.err }) : null),
     h("div", { class: "card" }, h("h3", { text: "Guild addon" }), h("dl", { class: "rows" },
       h("dt", { text: "Installed build" }), h("dd", { class: "mono", text: u.guild.current || "none yet" }), h("dt", { text: "Newest build" }), h("dd", { class: "mono", text: u.guild.latest || "unknown" })),
       h("div", { class: "actions" }, guildBtn), u.guild.err ? h("p", { class: "hint", text: u.guild.err }) : null));
@@ -356,7 +362,7 @@ async function syncNow() {
       syncButton(s);
       if (!s.sync_busy) break;
     }
-    if (current === "status") route();
+    route(); // every screen shows data the sync changed (Characters: last upload, Log, Status)
   } catch (e) { fail(e); const s = await get("/api/status").catch(() => null); if (s) syncButton(s); }
 }
 

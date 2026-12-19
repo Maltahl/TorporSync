@@ -71,6 +71,7 @@ pub fn post_items(api: &Api, dirs: &Dirs, wow: &Path) {
 
 /// post_items with its pacing: `gap` between parts, `delays` to wait out a 429/5xx on one part (tests pass zero/short ones).
 pub fn post_items_paced(api: &Api, dirs: &Dirs, wow: &Path, gap: std::time::Duration, delays: &[std::time::Duration]) {
+    if crate::config::vetoed(&dirs.load(), "items") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Some(mut body) = read(&text) else { continue };

@@ -28,7 +28,7 @@ const FONTS: [(&str, &[u8]); 3] = [
 ];
 
 /// Consent kind -> the words the Privacy screen shows (copied from Consent.lua's kinds; an unknown kind shows its raw key).
-pub const CONSENT_LABELS: [(&str, &str); 43] = [
+pub const CONSENT_LABELS: [(&str, &str); 47] = [
     ("net", "Talk to guildmates' TorporSim"), ("relay", "Relay my progress"), ("activity", "Activity notes"), ("position", "Map position"),
     ("voice", "Proximity voice"), ("prices", "AH prices"), ("farms", "Farming"), ("podium", "Run podium"), ("trail", "Trail"),
     ("routes", "Dungeon routes"), ("profcd", "Profession cooldowns"), ("wants", "Items I want"), ("gear", "Gear score"),
@@ -39,6 +39,7 @@ pub const CONSENT_LABELS: [(&str, &str); 43] = [
     ("personal", "Personal data"), ("pvplists", "PvP lists"), ("ratings", "Player ratings"), ("friendsmap", "Position to friends"),
     ("playercache", "Players I see"), ("fellowship", "Who I group with"), ("goldboard", "Gold board"), ("emotestats", "Emote stats"),
     ("duesbank", "Dues and bank log"), ("wpvp", "World-PvP captures"), ("bankchar", "Guild bank character"), ("goldfarm", "Gold farming"), ("raidprep2", "Raid readiness (more)"), ("signups", "Raid signups"),
+    ("journey", "Journey events"), ("orders", "Crafting orders"), ("softres", "Soft-reserve lists"), ("items", "Item scan"),
 ];
 
 // ---------------------------------------------------------------- request / response
@@ -1042,6 +1043,13 @@ pub fn spawn_for_run(dirs: &Dirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_pausable_upload_kind_has_a_privacy_label() {
+        for k in config::UPLOAD_KINDS {
+            assert!(CONSENT_LABELS.iter().any(|(c, _)| *c == k), "no label for {k}");
+        }
+    }
 
     #[test]
     fn redact_hides_secrets_and_keeps_text() {

@@ -74,6 +74,7 @@ pub fn events_in(text: &str) -> Vec<(String, i64, Value)> {
 
 /// Upload new events of all SavedVariables files. Errors are logged, never returned.
 pub fn post_journey(api: &Api, dirs: &Dirs, wow: &Path, st: &mut JourneyState) {
+    if crate::config::vetoed(&dirs.load(), "journey") { return; } // UI "Pause on this computer"
     let mut by_char: Vec<(String, Vec<(i64, Value)>)> = vec![];
     for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
         for (c, t, j) in events_in(&t) {

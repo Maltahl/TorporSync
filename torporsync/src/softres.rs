@@ -192,6 +192,7 @@ pub fn post(api: &Api, dirs: &Dirs, wow: &Path) -> Vec<String> {
 
 /// `post` against an explicit softres.it base URL (the tests point it at a mock).
 pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> {
+    if crate::config::vetoed(&dirs.load(), "softres") { return vec![]; } // UI "Pause on this computer"
     let mut st = dirs.load_state();
     let mut changed = false;
     let mut ids = vec![];
