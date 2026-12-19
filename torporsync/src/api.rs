@@ -380,6 +380,10 @@ impl Api {
             _ => bail!("version reply has no build"),
         }
     }
+    /// TorporSync's own newest release as the site lists it (selfupdate.rs); `{"version": null}` when none
+    pub fn torporsync_latest(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::GET, "/api/sync/torporsync/latest"))?.json()?)
+    }
     pub fn guild_zip(&self) -> Result<Vec<u8>> {
         let mut out = vec![];
         self.send(self.req(reqwest::Method::GET, "/api/addon/guild.zip"))?.take(64 << 20).read_to_end(&mut out)?;

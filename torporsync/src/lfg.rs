@@ -225,6 +225,7 @@ pub fn read(text: &str, now: i64) -> Option<(bool, Vec<Value>)> {
 /// Up-sync the player's live LFG post (or forget on withdrawal) across account `TorporSim.lua` files.
 /// Returns `true` if any game LFG post was uploaded or deleted on the server (so the caller can refresh `GuildLfg.lua` immediately).
 pub fn post_lfg(api: &Api, dirs: &Dirs, wow: &Path) -> bool {
+    if crate::config::vetoed(&dirs.load(), "lfg") { return false; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let acct = wow.join("WTF").join("Account");
     let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow)

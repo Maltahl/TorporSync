@@ -12,11 +12,23 @@ Get the binary for your system from the latest [release](../../releases/latest):
 TorporSync is not code-signed yet. Windows SmartScreen: More info, then Run anyway. macOS Gatekeeper: right-click, Open.
 
 ## Use
-Double-click (or run `torporsync` with no command): it finds WoW, sets up, links this computer to your aggro.torpor.dk account once,
-then keeps running while you play. Other commands:
+Double-click (or run `torporsync` with no command): TorporSync opens its window in your web browser (a page served by TorporSync on
+your own computer, `127.0.0.1` only; it is not on the internet). It finds WoW, lets you pick the game folder (or browse for it), links this computer to your
+aggro.torpor.dk account once, then keeps running while you play. Leave the console window open; closing it stops TorporSync.
+The window has Status, Game folder, Account, Privacy (your in-game answers, read-only, plus a "Pause on this computer" switch per upload kind),
+Characters (an upload switch per character), Log and Updates (TorporSync itself, and the guild addon). Updating TorporSync is only ever a button press
+(or `torporsync update`); it checks the download against the site's size and checksum first. `torporsync --no-ui` keeps the old console-only flow.
+
+Open it like any program (made on your computer, so Windows and macOS do not flag it):
+- Windows: press "Make a shortcut" on the Status screen (or run `torporsync ui --shortcut`); "TorporSync" is then in the Start menu.
+- macOS: the same button makes `~/Applications/TorporSync.app`; open it from Launchpad or Spotlight.
+- Linux: the same button makes `~/.local/share/applications/torporsync.desktop`; it shows up in your applications menu.
+
+Other commands:
 - `torporsync sync` / `torporsync sync --now`: one up and down pass right away (what the running program does on its ticks), then exit.
   Up: your character exports, orders, price and route uploads you said yes to in the addon. Down: the guild board, LFG, updates.
   The log is `torporsync.log` in TorporSync's data folder.
+- `torporsync ui` opens the window (starts it when it is not running; a second copy is never started), `torporsync update` installs the newest TorporSync.
 - `torporsync status`, `torporsync link`, `torporsync unlink`, `torporsync install`, `torporsync backup`, `torporsync restore`: see `torporsync --help`.
 
 What goes up is always behind the addon's own consent boxes. Dungeon routes (consent "routes"): your finished dungeon runs (floors,

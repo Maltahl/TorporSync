@@ -164,6 +164,7 @@ pub fn said_no(text: &str) -> bool {
 /// Upload the deltas of every consenting book, in chunks; the mark moves after each stored chunk, so a big first upload spreads over the
 /// server's hourly limit instead of starting over. The first failure (429 included) ends the pass. Errors are logged.
 pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "prices") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     // account files only (WTF/Account/<A>/SavedVariables/TorporSim.lua): the per-character files hold no TorporSimDB
     let acct = wow.join("WTF").join("Account");

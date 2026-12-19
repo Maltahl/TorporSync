@@ -72,26 +72,72 @@ pub fn extract(text: &str) -> Result<Found> {
     Ok(f)
 }
 
+/// `TorporSimDB.chars["Name-Realm"].charJson` -> (that JSON text, "Name-Realm"): who an export belongs to (UI Characters screen, skip switch)
+pub fn char_keys(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (name, v) in lua::parse_file(text).unwrap_or_default() {
+        if let (true, Some(lua::Lv::Table(chars))) = (name == "TorporSimDB", v.get("chars")) {
+            for (k, e) in chars {
+                if let (Some(k), Some(j)) = (k.str(), e.get("charJson").and_then(|j| j.str())) {
+                    out.insert(j.to_string(), k.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An export without its top-level "personal" block (UI pause of the "personal" kind)
+fn without_personal(j: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(j) {
+        Ok(mut v) if v.get("personal").is_some() => {
+            v.as_object_mut().map(|o| o.remove("personal"));
+            serde_json::to_string(&v).unwrap_or_else(|_| j.to_string())
+        }
+        _ => j.to_string(),
+    }
+}
+
 /// Upload what is new in one SavedVariables file. Returns (characters sent, relay blob ids the site stored: the addon may drop them, see inbox::write_sync).
+/// Characters in `cfg.skip_chars` are not sent; with the "personal" kind paused the personal block is left out of each export.
 pub fn upload_file(api: &Api, dirs: &Dirs, path: &Path, delays: &[Duration]) -> Result<(usize, Vec<String>)> {
-    let found = extract(&std::fs::read_to_string(path)?)?;
+    let text = std::fs::read_to_string(path)?;
+    let found = extract(&text)?;
+    let keys = char_keys(&text);
+    let cfg = dirs.load();
     let known = dirs.load_state().uploaded;
     let mut new = vec![];
+    let mut results: Vec<(String, Result<(), String>)> = vec![];
     for j in &found.chars {
-        let h = hash(j);
+        let key = keys.get(j.as_str()).cloned();
+        if key.as_ref().is_some_and(|k| cfg.skip_chars.contains(k)) {
+            continue;
+        }
+        let body = if crate::config::vetoed(&cfg, "personal") { without_personal(j) } else { j.clone() };
+        let h = hash(&body);
         if known.contains(&h) {
             continue;
         }
-        let s = pack("TSIM-CHAR1", j);
+        let s = pack("TSIM-CHAR1", &body);
         match api::retry(delays, || api.import(&s)) {
-            Ok(_) => new.push(h),
-            Err(e) => dirs.log(&format!("upload failed for {}: {e}", path.file_name().unwrap().to_string_lossy())),
+            Ok(_) => {
+                new.push(h);
+                results.extend(key.map(|k| (k, Ok(()))));
+            }
+            Err(e) => {
+                dirs.log(&format!("upload failed for {}: {e}", path.file_name().unwrap().to_string_lossy()));
+                results.extend(key.map(|k| (k, Err(e.to_string()))));
+            }
         }
     }
     let sent = new.len();
     dirs.update_state(|st| {
         st.uploaded.extend(new);
         st.uploaded.drain(..st.uploaded.len().saturating_sub(500));
+        let at = crate::status::now();
+        for (k, r) in results {
+            st.char_ups.insert(k, crate::config::LastRun { at, ok: r.is_ok(), n: 1, err: r.err().map(|e| e.chars().take(200).collect()), ..Default::default() });
+        }
     })?;
     let mut acked = vec![];
     // RELAY_BATCH blobs a request: the server takes 20 but its body cap (1.5 MB) is below 20 full 64 KB blobs, and one oversized batch would never go through

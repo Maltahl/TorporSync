@@ -65,6 +65,15 @@ fn auto_backup(dirs: &Dirs, wow: &Path) {
 }
 
 pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
+    for h in start(dirs, wow)? {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+/// Start the sync threads (up, down, LFG, screenshots, prices, wants, ratings, dues, answers) and return their handles; `run` joins them,
+/// the UI (`ui.rs`) leaves them running next to its server.
+pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
     auto_backup(&dirs, &wow);
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Arc::new(Api::new(&dirs.api(), Some(token)));
@@ -83,9 +92,14 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
             let period = Duration::from_secs(15 * 60);
             let mut next = Instant::now();
             loop {
-                if let Err(e) = down::sync_guild(&api, &dirs, &addons(&wow), &api::backoff()[..3]) {
-                    dirs.log(&format!("guild sync: {e}"));
+                match down::sync_guild(&api, &dirs, &addons(&wow), &api::backoff()[..3]) {
+                    Ok(_) => crate::status::down_ok(&dirs, dirs.load().guild_build.as_deref()),
+                    Err(e) => {
+                        dirs.log(&format!("guild sync: {e}"));
+                        crate::status::down_err(&dirs, &format!("guild sync: {e}"));
+                    }
                 }
+                crate::status::tick_due("down", period.as_secs());
                 next += period; // fixed cadence: a slow sync never drifts the deadline
                 let now = Instant::now();
                 if next > now { thread::sleep(next - now); } else { next = now; }
@@ -155,10 +169,8 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
         hs.push(thread::spawn(move || answer_loop(&api, &dirs, &wow, 25)));
     }
-    for h in hs {
-        let _ = h.join();
-    }
-    Ok(())
+    crate::status::set_running(true);
+    Ok(hs)
 }
 
 /// `torporsync sync --now`: one up + down pass (what the daemon's ticks do), then exit.
@@ -166,11 +178,12 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Api::new(&dirs.api(), Some(token));
     let mut upped = 0;
+    let mut failed = false;
     let mut acked = vec![];
     for p in up::saved_variable_files(wow) {
         match up::upload_file(&api, dirs, &p, &api::backoff()[..4]) {
             Ok((n, a)) => { upped += n; acked.extend(a); }
-            Err(e) => dirs.log(&format!("up-sync {}: {e}", p.display())),
+            Err(e) => { failed = true; dirs.log(&format!("up-sync {}: {e}", p.display())); crate::status::up_err(dirs, &format!("up-sync: {e}")); }
         }
     }
     // the outboxes that ride the same SavedVariables files, as the daemon's ticks do: orders, the softres queue, price deltas
@@ -191,9 +204,10 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
         Ok(n) => dirs.log(&format!("guild lfg: {n} bytes")),
         Err(e) => dirs.log(&format!("guild lfg: {e}")),
     }
+    if !failed { crate::status::up_ok(dirs, upped); }
     match down::sync_guild(&api, dirs, &addons(wow), &api::backoff()[..3]) {
-        Ok(_) => dirs.log("sync --now: guild board down"),
-        Err(e) => dirs.log(&format!("guild sync: {e}")),
+        Ok(_) => { dirs.log("sync --now: guild board down"); crate::status::down_ok(dirs, dirs.load().guild_build.as_deref()); }
+        Err(e) => { dirs.log(&format!("guild sync: {e}")); crate::status::down_err(dirs, &format!("guild sync: {e}")); }
     }
     println!("synced now: {upped} export(s) up; guild board + LFG down. The log is {}", dirs.data.join("torporsync.log").display());
     Ok(())
@@ -218,10 +232,12 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
                 if n > 0 {
                     dirs.log(&format!("uploaded {n} character export(s)"));
                 }
+                crate::status::up_ok(dirs, n);
                 let _ = write_sync(api, dirs, wow, &[orders, sr, acked].concat(), fresh);
             }
             Err(e) => {
                 dirs.log(&format!("up-sync {}: {e}", p.display()));
+                crate::status::up_err(dirs, &format!("up-sync: {e}"));
                 if !orders.is_empty() || !sr.is_empty() {
                     let _ = write_sync(api, dirs, wow, &[orders, sr].concat(), fresh);
                 }
@@ -414,7 +430,7 @@ pub fn open_browser(url: &str) {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
     if r.is_err() {
-        println!("(could not open a browser; open the link yourself)");
+        println!("(could not open a browser; open this link yourself: {url})");
     }
 }
 

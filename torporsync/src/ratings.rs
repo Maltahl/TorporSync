@@ -75,6 +75,7 @@ fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UN
 /// Send the shared ratings of every consenting SavedVariables file as ONE set (the server keeps one set per account, so two WoW accounts must not replace
 /// each other's), when it changed; forget on the server once when no file consents any more. Errors are logged, tried again next pass.
 pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "ratings") { return; } // UI "Pause on this computer"
     let (mut any_yes, mut any_file, mut me, mut main, mut all) = (false, false, String::new(), String::new(), Vec::<Value>::new());
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
