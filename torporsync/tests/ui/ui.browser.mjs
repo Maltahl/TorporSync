@@ -195,10 +195,11 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     // log filter
     await page.evaluate(() => { location.hash = "#/log"; });
     await page.waitForSelector(".well");
-    const all = (await page.textContent(".well")).split("\n").length;
+    await page.waitForFunction(() => /linked/.test(document.querySelector(".well")?.textContent || ""), null, { timeout: 10000 });
+    await page.fill("#q", "no-such-line-zz");
+    await page.waitForFunction(() => document.querySelector(".well").textContent === "Nothing logged yet.", null, { timeout: 10000 });
     await page.fill("#q", "linked");
-    await page.waitForFunction((n) => (document.querySelector(".well").textContent.split("\n").length) < n, all, { timeout: 10000 });
-    assert.match(await page.textContent(".well"), /linked/);
+    await page.waitForFunction(() => /linked/.test(document.querySelector(".well")?.textContent || ""), null, { timeout: 10000 });
 
     // a pause switch is saved
     await page.evaluate(() => { location.hash = "#/privacy"; });
