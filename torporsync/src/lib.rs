@@ -5,6 +5,7 @@ pub mod boards;
 pub mod config;
 pub mod discover;
 pub mod down;
+pub mod duels;
 pub mod errors;
 pub mod dues;
 pub mod farms;

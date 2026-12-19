@@ -360,6 +360,14 @@ impl Api {
     pub fn pvplists_forget(&self) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/pvplists"))?.json()?)
     }
+    /// Own guild duels (duels.rs) -> `{"stored": N, "dropped": N}`.
+    pub fn duels_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/duels").json(body))?.json()?)
+    }
+    /// Consent "pvpladder" withdrawn: the server forgets this account's duel lines.
+    pub fn duels_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/duels"))?.json()?)
+    }
     /// Consent "lfg" withdrawn: the server forgets this account's live LFG posts.
     pub fn lfg_forget(&self) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/lfg"))?.json()?)

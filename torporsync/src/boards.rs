@@ -83,6 +83,7 @@ pub fn post_boards(api: &Api, dirs: &Dirs, wow: &Path) {
         let Some(r) = read(&text, today()) else { continue };
         let (file, src) = (p.display().to_string(), farms::src_of(&p));
         for (kind, yes, rows) in [("gold", r.gold_yes, &r.gold), ("emotes", r.emote_yes, &r.emotes)] {
+            if crate::config::vetoed(&dirs.load(), if kind == "gold" { "goldboard" } else { "emotestats" }) { continue } // UI "Pause on this computer"
             let (sent_key, mark) = (format!("{kind}|{file}"), format!("forgot|{kind}|{src}"));
             if !yes {
                 if dirs.load_state().board_sent.contains_key(&mark) { continue }

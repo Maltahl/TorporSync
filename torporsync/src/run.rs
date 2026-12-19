@@ -193,6 +193,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     crate::guildbank::post_guildbank(&api, dirs, wow, &mut Default::default());
     crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
     crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
+    crate::duels::post_duels(&api, dirs, wow); // PvP duel ladder: consent "pvpladder" only
     crate::ratings::post_ratings(&api, dirs, wow); // SOC-09: consent "ratings" only
     acked.extend(crate::softres::post(&api, dirs, wow));
     let _ = write_sync(&api, dirs, wow, &acked, false);
@@ -264,6 +265,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
         crate::guildbank::post_guildbank(api, dirs, wow, &mut bank.borrow_mut()); // GLD-03: consent "bankchar" only
         crate::ratings::post_ratings(api, dirs, wow); // SOC-09: shared player ratings, consent "ratings" only
         crate::pvplists::post_pvplists(api, dirs, wow); // 14D: own PvP list entries, consent "pvplists" only
+        crate::duels::post_duels(api, dirs, wow); // PvP duel ladder, consent "pvpladder" only
         crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
         crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
     };

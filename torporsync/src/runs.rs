@@ -314,6 +314,7 @@ fn post_tries(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) -> bool {
 
 /// Upload new runs and trophies of all SavedVariables files. Errors are logged, never returned.
 pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
+    if crate::config::vetoed(&dirs.load(), "podium") { return; } // UI "Pause on this computer"
     let mut by_char: HashMap<String, (Batch, Batch)> = HashMap::new();
     for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
         for (c, r, t) in runs_in(&t) {
@@ -404,6 +405,7 @@ fn award_key(c: &str, a: &Value) -> String { format!("{c}#a#{}#{}#{}", a["run"].
 
 /// Upload the awards not sent yet (the server stores each run/item/winner once). Errors are logged, never returned.
 pub fn post_awards(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
+    if crate::config::vetoed(&dirs.load(), "podium") { return; } // UI "Pause on this computer"
     let mut by_char: HashMap<String, Vec<Value>> = HashMap::new();
     for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
         for (c, l) in awards_in(&t) {

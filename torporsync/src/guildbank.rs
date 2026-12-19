@@ -82,6 +82,7 @@ pub fn read(text: &str) -> Option<(Option<bool>, Vec<Value>)> {
 pub type Sent = HashMap<PathBuf, u64>;
 
 pub fn post_guildbank(api: &Api, dirs: &Dirs, wow: &Path, sent: &mut Sent) {
+    if crate::config::vetoed(&dirs.load(), "bankchar") { return; } // UI "Pause on this computer"
     let acct = wow.join("WTF").join("Account");
     let files: Vec<(PathBuf, Option<bool>, Vec<Value>)> = up::saved_variable_files(wow)
         .into_iter()

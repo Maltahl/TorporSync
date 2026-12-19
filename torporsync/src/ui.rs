@@ -28,7 +28,7 @@ const FONTS: [(&str, &[u8]); 3] = [
 ];
 
 /// Consent kind -> the words the Privacy screen shows (copied from Consent.lua's kinds; an unknown kind shows its raw key).
-pub const CONSENT_LABELS: [(&str, &str); 42] = [
+pub const CONSENT_LABELS: [(&str, &str); 43] = [
     ("net", "Talk to guildmates' TorporSim"), ("relay", "Relay my progress"), ("activity", "Activity notes"), ("position", "Map position"),
     ("voice", "Proximity voice"), ("prices", "AH prices"), ("farms", "Farming"), ("podium", "Run podium"), ("trail", "Trail"),
     ("routes", "Dungeon routes"), ("profcd", "Profession cooldowns"), ("wants", "Items I want"), ("gear", "Gear score"),
@@ -38,7 +38,7 @@ pub const CONSENT_LABELS: [(&str, &str); 42] = [
     ("lfgcards", "Group finder cards"), ("errors", "Error reports"), ("lfg", "Looking-for-group post"), ("raretimers", "Rare timers"),
     ("personal", "Personal data"), ("pvplists", "PvP lists"), ("ratings", "Player ratings"), ("friendsmap", "Position to friends"),
     ("playercache", "Players I see"), ("fellowship", "Who I group with"), ("goldboard", "Gold board"), ("emotestats", "Emote stats"),
-    ("duesbank", "Dues and bank log"), ("wpvp", "World-PvP captures"), ("bankchar", "Guild bank character"), ("goldfarm", "Gold farming"), ("raidprep2", "Raid readiness (more)"),
+    ("duesbank", "Dues and bank log"), ("wpvp", "World-PvP captures"), ("bankchar", "Guild bank character"), ("goldfarm", "Gold farming"), ("raidprep2", "Raid readiness (more)"), ("signups", "Raid signups"),
 ];
 
 // ---------------------------------------------------------------- request / response
