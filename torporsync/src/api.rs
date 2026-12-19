@@ -102,7 +102,7 @@ pub fn backoff() -> Vec<Duration> {
 
 /// Signed updates kept per fetch and written to Sync.lua; the addon reads as many (Updates.lua IngestSync). The server's whole set,
 /// every kind with 8 market chunks, is 21 (the 4.21 "wbuff" world-buff kind included).
-pub const MAX_UPDATES: usize = 24;
+pub const MAX_UPDATES: usize = 26;
 
 /// `<16 hex>.<base64url>.<base64url>`, <= 16000 chars. Payloads are written into Lua source, so this whitelist is the injection guard.
 pub fn update_ok(p: &str) -> bool {
@@ -184,6 +184,10 @@ impl Api {
     pub fn signups(&self, char: &str, signups: &[&Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/signups").json(&json!({ "char": char, "signups": signups })))?.json()?)
     }
+    /// Raid boss tries of one character ("First-Surname"), <= 100 -> `{"stored":N}`; 403 when the character is not on this account.
+    pub fn raid_tries(&self, char: &str, tries: &[&Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/raidtries").json(&json!({ "char": char, "tries": tries })))?.json()?)
+    }
     /// Trail chunks of one character ("Name-Realm") -> `{"stored":N}`; 403 when the character is not on this account.
     pub fn trail(&self, char: &str, chunks: &[&Value]) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/trail").json(&json!({ "char": char, "chunks": chunks })))?.json()?)
@@ -199,6 +203,10 @@ impl Api {
     /// Guild member positions + dungeon map bounds -> `{"stored":N}`.
     pub fn positions(&self, items: &[Value], bounds: &Value) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/positions").json(&json!({ "items": items, "mapBounds": bounds })))?.json()?)
+    }
+    /// Members' profession cooldowns (profcd.rs) -> `{"stored":N}`.
+    pub fn profcd(&self, items: &[Value]) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/profcd").json(&json!({ "items": items })))?.json()?)
     }
     /// The addon's order outbox items (orders.rs) -> `{"acked":[oid],"rejected":[{id,reason}]}`.
     pub fn orders(&self, items: &[Value]) -> Result<Value> {
@@ -241,6 +249,14 @@ impl Api {
     /// Route sharing turned off in one SavedVariables file: the server forgets that file's runs (src: farms::src_of, hex).
     pub fn routes_forget(&self, src: &str) -> Result<Value> {
         Ok(self.send(self.req(reqwest::Method::DELETE, &format!("/api/sync/routes?src={src}")))?.json()?)
+    }
+    /// GLD-04: the addon's scrubbed errors (errors.rs, consent "errors") -> `{"stored":N}`.
+    pub fn errors(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/errors").json(body))?.json()?)
+    }
+    /// Error reports turned off: the server forgets this account's.
+    pub fn errors_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/errors"))?.json()?)
     }
     /// 4.20.1 "Scan server": one part of a finished in-game item scan (itemscan.rs) -> `{"part","parts","done"}`.
     pub fn items(&self, body: &Value) -> Result<Value> {
@@ -285,6 +301,14 @@ impl Api {
         let mut out = vec![];
         self.send(self.req(reqwest::Method::GET, "/api/guild/wants"))?.take(4 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
+    }
+    /// The guild bank character's reads (guildbank.rs, consent "bankchar") -> `{"stored": N}`.
+    pub fn guildbank_post(&self, body: &Value) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/guildbank").json(body))?.json()?)
+    }
+    /// Consent "bankchar" withdrawn: the server forgets this account's guild bank parts.
+    pub fn guildbank_forget(&self) -> Result<Value> {
+        Ok(self.send(self.req(reqwest::Method::DELETE, "/api/sync/guildbank"))?.json()?)
     }
     /// Guild LFG board (lfg.rs down-sync) -> `{"at", "ttl", "staleAfter", "posts": [...]}`.
     pub fn guild_lfg(&self) -> Result<Value> {
