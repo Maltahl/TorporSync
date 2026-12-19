@@ -430,7 +430,7 @@ pub fn open_browser(url: &str) {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
     if r.is_err() {
-        println!("(could not open a browser; open the link yourself)");
+        println!("(could not open a browser; open this link yourself: {url})");
     }
 }
 
