@@ -135,7 +135,12 @@ impl Api {
     }
 
     pub fn link_start(&self, device: &str) -> Result<LinkStart> {
-        Ok(self.send(self.req(reqwest::Method::POST, "/api/sync/link/start").json(&json!({ "device": device })))?.json()?)
+        let s: LinkStart = self.send(self.req(reqwest::Method::POST, "/api/sync/link/start").json(&json!({ "device": device })))?.json()?;
+        // the code goes into a URL handed to `cmd /c start` on Windows: letters, digits, - and _ only (no & | ^ ...)
+        if s.code.is_empty() || s.code.len() > 64 || !s.code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            anyhow::bail!("the site sent a link code that is not valid");
+        }
+        Ok(s)
     }
     /// None while the member has not confirmed on the site yet.
     pub fn link_poll(&self, poll: &str) -> Result<Option<String>> {

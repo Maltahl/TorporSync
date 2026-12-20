@@ -1088,6 +1088,38 @@ fn softres_queue_goes_up_once_savedvariables_are_never_written_and_the_ack_lands
 }
 
 #[test]
+fn link_start_refuses_a_code_that_is_not_plain() {
+    let m = mock(|r| match r.1.as_str() {
+        "/api/sync/link/start" => (200, json(r#"{"code":"A&calc.exe","poll":"p","expiresIn":30}"#)),
+        _ => (404, json("")),
+    });
+    let api = Api::new(&m.base, None);
+    assert!(api.link_start("pc").is_err(), "a code with & would run as a second cmd command on Windows");
+}
+
+#[test]
+fn softres_round_keeps_what_another_thread_wrote_to_state_json_meanwhile() {
+    let sv = r#"TorporSimDB = { ["srQueue"] = { { ["code"] = "QbY6DPKd", ["at"] = 100 } } }"#;
+    let (t, d) = sr_setup(sv);
+    let d2 = d.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        p if p.starts_with("/api/raid/") => (200, sr_raid_json()),
+        "/api/sync/softres" => {
+            // the shot/answer threads write state.json while a softres round is on the wire
+            d2.update_state(|st| st.used_slots.push(7)).unwrap();
+            (200, json(r#"{"stored":1,"rejected":0}"#))
+        }
+        _ => (404, json("")),
+    });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let ids = torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    assert_eq!(ids, vec!["sr.QbY6DPKd".to_string()]);
+    let st = d.load_state();
+    assert!(st.sr_done.contains_key("QbY6DPKd"), "the round's own result is saved");
+    assert_eq!(st.used_slots, vec![7], "a write by another thread during the round is not lost");
+}
+
+#[test]
 fn softres_forget_deletes_own_uploads_once_per_entry() {
     let dels = Arc::new(Mutex::new(0));
     let d2 = dels.clone();

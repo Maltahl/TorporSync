@@ -32,7 +32,7 @@ pub struct Config {
 }
 
 /// The kinds a TorporSync module uploads under (consent kinds); the UI's Privacy screen offers a pause switch for each.
-pub const UPLOAD_KINDS: [&str; 21] = ["prices", "farms", "trail", "lfg", "personal", "routes", "ratings", "pvplists", "pvpladder", "goldboard", "emotestats", "bankchar", "profcd", "signups", "podium", "position", "activity", "journey", "orders", "softres", "items"];
+pub const UPLOAD_KINDS: [&str; 23] = ["prices", "farms", "trail", "lfg", "personal", "routes", "ratings", "pvplists", "pvpladder", "goldboard", "emotestats", "bankchar", "profcd", "signups", "podium", "position", "activity", "journey", "orders", "softres", "items", "errors", "duesbank"];
 
 /// true when the player paused this upload kind on this computer (the module then skips its whole pass)
 pub fn vetoed(cfg: &Config, kind: &str) -> bool {

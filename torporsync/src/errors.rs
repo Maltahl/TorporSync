@@ -40,6 +40,7 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 }
 
 pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "errors") { return } // UI "Pause on this computer"
     let (mut any, mut yes, mut all) = (false, false, vec![]);
     for p in up::saved_variable_files(wow) {
         let Some((y, errs)) = std::fs::read_to_string(&p).ok().and_then(|t| read(&t)) else { continue };

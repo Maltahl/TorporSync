@@ -195,6 +195,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
     if crate::config::vetoed(&dirs.load(), "softres") { return vec![]; } // UI "Pause on this computer"
     let mut st = dirs.load_state();
     let mut changed = false;
+    let (mut d_done, mut d_forg) = (vec![], vec![]); // what this round changed: merged under the state lock at the end (the shot/answer threads write state.json meanwhile)
     let mut ids = vec![];
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
@@ -225,6 +226,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
                         continue; // a 2xx that stored nothing is not a completion: retry next round
                     }
                     st.sr_done.insert(q.code.clone(), q.at);
+                    d_done.push((q.code.clone(), q.at));
                     changed = true;
                     ids.push(format!("sr.{}", q.code));
                     if let Some(rej) = v.get("rejected").and_then(Value::as_i64).filter(|n| *n > 0) {
@@ -235,6 +237,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
                 Err(e) if e.downcast_ref::<Retryable>().is_some() => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
                 Err(e) => {
                     st.sr_done.insert(q.code.clone(), q.at);
+                    d_done.push((q.code.clone(), q.at));
                     changed = true;
                     ids.push(format!("sr.{}", q.code));
                     dirs.log(&format!("softres {}: dropped: {e}", q.code));
@@ -254,7 +257,8 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
                 let what = code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
                 match api.softres_forget(code.as_deref()) {
                     Ok(v) => {
-                        st.sr_forgotten.insert(key, at);
+                        st.sr_forgotten.insert(key.clone(), at);
+                        d_forg.push((key, at));
                         changed = true;
                         if let Some(n) = v.get("forgotten").and_then(Value::as_i64).filter(|n| *n > 0) {
                             dirs.log(&format!("softres: forgot {n} own upload(s){what}"));
@@ -265,7 +269,10 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
             }
         }
     }
-    if changed && let Err(e) = dirs.save_state(&st) {
+    if changed && let Err(e) = dirs.update_state(|s| {
+        for (k, v) in d_done { s.sr_done.insert(k, v); }
+        for (k, v) in d_forg { s.sr_forgotten.insert(k, v); }
+    }) {
         dirs.log(&format!("softres state: {e}"));
     }
     ids

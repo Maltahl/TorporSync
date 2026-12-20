@@ -42,7 +42,9 @@ fn item(name: &str, e: &lua::Lv, now: i64) -> Option<(i64, Value)> {
 pub fn collect(texts: &[String], now: i64) -> Vec<Value> {
     let mut best: HashMap<String, (i64, Value)> = HashMap::new();
     for t in texts {
-        for (_, v) in lua::parse_file(t).unwrap_or_default() {
+        for (name, v) in lua::parse_file(t).unwrap_or_default() {
+            // consent is account-wide: a leftover entry of another character is not sent once any switch-off happened on this account
+            if name != "TorporSimDB" || v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("profcd")) != Some(&lua::Lv::Bool(true)) { continue }
             if let Some(lua::Lv::Table(p)) = v.get("profcd") {
                 for (k, e) in p {
                     let lua::Lv::Str(name) = k else { continue };
@@ -78,7 +80,7 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     #[test]
     fn validates_like_the_server() {
-        let lua = format!(r#"TorporSimDB = {{ profcd = {{
+        let lua = format!(r#"TorporSimDB = {{ comms = {{ consent = {{ profcd = true }} }}, profcd = {{
             ["Mem-Ber"] = {{ t = {t}, cds = {{ {{ id = 18560, n = "Mooncloth", at = {a2} }}, {{ id = 17187, n = "Transmute: Arcanite", at = {a1} }}, {{ id = 0, n = "Bad", at = {a1} }}, {{ id = 5, n = "|cffff0000x", at = {a1} }} }} }},
             ["Future"] = {{ t = {f}, cds = {{}} }}, ["Pipe|Name"] = {{ t = {t}, cds = {{}} }}, ["TooMany"] = {{ t = {t}, cds = {{ {} }} }} }} }}"#,
             (0..13).map(|i| format!(r#"{{ id = {}, n = "x", at = {} }}"#, i + 1, NOW + 5)).collect::<Vec<_>>().join(", "),
@@ -89,8 +91,15 @@ mod tests {
         assert_eq!(v[0]["cds"], json!([{ "id": 17187, "n": "Transmute: Arcanite", "at": NOW + 100 }, { "id": 18560, "n": "Mooncloth", "at": NOW + 200 }]));
     }
     #[test]
+    fn a_file_without_consent_profcd_is_never_read() {
+        let mk = |c: &str| format!(r#"TorporSimDB = {{ {c} profcd = {{ ["A-B"] = {{ t = {}, cds = {{ {{ id = 1, n = "x", at = {} }} }} }} }} }}"#, NOW - 5, NOW + 50);
+        assert!(collect(&[mk("")], NOW).is_empty(), "never asked");
+        assert!(collect(&[mk("comms = { consent = { profcd = false } },")], NOW).is_empty(), "withdrawn on another character: its leftover entry stays here");
+        assert_eq!(collect(&[mk("comms = { consent = { profcd = true } },")], NOW).len(), 1);
+    }
+    #[test]
     fn newest_file_wins_per_character() {
-        let one = |t: i64, id: i64| format!(r#"TorporSimDB = {{ profcd = {{ ["A-B"] = {{ t = {t}, cds = {{ {{ id = {id}, n = "x", at = {} }} }} }} }} }}"#, NOW + 50);
+        let one = |t: i64, id: i64| format!(r#"TorporSimDB = {{ comms = {{ consent = {{ profcd = true }} }}, profcd = {{ ["A-B"] = {{ t = {t}, cds = {{ {{ id = {id}, n = "x", at = {} }} }} }} }} }}"#, NOW + 50);
         let v = collect(&[one(NOW - 100, 1), one(NOW - 5, 2)], NOW);
         assert_eq!(v[0]["cds"][0]["id"], 2);
     }

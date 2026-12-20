@@ -51,7 +51,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
 
 /// The asset URL must be a GitHub release download.
 pub fn url_ok(url: &str) -> bool {
-    url.starts_with("https://github.com/") && url.contains("/releases/download/") && !url.contains(['@', '\\', ' ']) && !url.contains("..")
+    url.starts_with("https://github.com/Maltahl/TorporSync/releases/download/") && !url.contains(['@', '\\', ' ']) && !url.contains("..")
 }
 
 pub fn redirect_host_ok(host: &str) -> bool {
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn urls_and_redirect_hosts() {
         assert!(url_ok("https://github.com/Maltahl/TorporSync/releases/download/v0.6.4/torporsync-linux-x86_64"));
-        for bad in ["http://github.com/a/b/releases/download/v/x", "https://github.com.evil.example/a/releases/download/v/x", "https://github.com/a/b/archive/x.zip", "https://evil.example/releases/download/x", "https://github.com/a/../b/releases/download/x", "https://x@github.com/a/releases/download/x"] {
+        for bad in ["https://github.com/evil/TorporSync/releases/download/v1/x", "https://github.com/Maltahl/other/releases/download/v1/x", "http://github.com/a/b/releases/download/v/x", "https://github.com.evil.example/a/releases/download/v/x", "https://github.com/a/b/archive/x.zip", "https://evil.example/releases/download/x", "https://github.com/a/../b/releases/download/x", "https://x@github.com/a/releases/download/x"] {
             assert!(!url_ok(bad), "{bad}");
         }
         assert!(redirect_host_ok("github.com") && redirect_host_ok("objects.githubusercontent.com"));
@@ -215,7 +215,7 @@ mod tests {
         rel.version = Some("0.6.4".into());
         assert!(plan(&rel, "0.6.3").1.is_err(), "no asset yet");
         if let Some(k) = asset_key() {
-            rel.assets.insert(k.into(), Asset { url: "https://github.com/a/b/releases/download/v/x".into(), sha256: "a".repeat(64), size: 10 });
+            rel.assets.insert(k.into(), Asset { url: "https://github.com/Maltahl/TorporSync/releases/download/v/x".into(), sha256: "a".repeat(64), size: 10 });
             assert!(plan(&rel, "0.6.3").1.is_ok());
             rel.assets.insert(k.into(), Asset { url: "https://evil.example/x".into(), sha256: "a".repeat(64), size: 10 });
             assert!(plan(&rel, "0.6.3").1.is_err());

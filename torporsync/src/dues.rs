@@ -60,6 +60,7 @@ pub fn read_bank(text: &str) -> Option<(bool, Vec<Value>)> {
     db.then_some((yes, out))
 }
 pub fn post_bank(api: &Api, dirs: &Dirs, wow: &Path) {
+    if crate::config::vetoed(&dirs.load(), "duesbank") { return } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Some((yes, lines)) = read_bank(&text) else { continue };
