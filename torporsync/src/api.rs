@@ -118,6 +118,12 @@ pub fn update_ok(p: &str) -> bool {
     p.len() <= 16000 && matches!((it.next(), it.next(), it.next(), it.next()), (Some(a), Some(b), Some(c), None) if a.len() == 16 && a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) && b64(b) && b64(c))
 }
 
+/// The sentence in the site's answer {"error":{"code","message"}}; anything else as it came (at most 200 characters)
+fn said(body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    v["error"]["message"].as_str().unwrap_or(body).chars().take(200).collect()
+}
+
 impl Api {
     pub fn new(base: &str, token: Option<String>) -> Api {
         let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()).user_agent(concat!("torporsync/", env!("CARGO_PKG_VERSION"))).build().expect("http client");
@@ -149,8 +155,7 @@ impl Api {
             crate::status::error(&gave_up);
             bail!(gave_up)
         }
-        let body = resp.text().unwrap_or_default();
-        let msg = format!("HTTP {}: {}", s.as_u16(), body.chars().take(200).collect::<String>());
+        let msg = format!("HTTP {}: {}", s.as_u16(), said(&resp.text().unwrap_or_default()));
         if s.is_server_error() || s.as_u16() == 429 { Err(Retryable(msg).into()) } else { Err(anyhow!(msg)) }
     }
 
@@ -450,5 +455,17 @@ mod update_tests {
         }
         assert!(!update_ok(&format!("0123456789abcdef.{}.b", "a".repeat(16000))));
         assert!(update_ok(&format!("0123456789abcdef.{}.b", "a".repeat(15900))));
+    }
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::said;
+    #[test]
+    fn an_error_shows_the_sites_sentence_not_its_json() {
+        assert_eq!(said(r#"{"error":{"code":"forbidden","message":"Not your guild character"}}"#), "Not your guild character");
+        assert_eq!(said("<html>502 Bad Gateway</html>"), "<html>502 Bad Gateway</html>");
+        assert_eq!(said(r#"{"ok":false}"#), r#"{"ok":false}"#);
+        assert_eq!(said(&"ø".repeat(300)).chars().count(), 200);
     }
 }

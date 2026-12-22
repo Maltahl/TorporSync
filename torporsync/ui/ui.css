@@ -112,3 +112,4 @@ label.field{display:block;margin:.25rem 0}
   .btn,#nav a,.cand{transition:border-color .12s,background-color .12s}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+.linkcode{font-size:1.5rem;font-weight:700;letter-spacing:.08em;margin:0 0 .5rem}

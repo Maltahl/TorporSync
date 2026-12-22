@@ -205,7 +205,7 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     await page.evaluate(() => { location.hash = "#/privacy"; });
     await page.waitForSelector("[role=switch]");
     await page.locator("[role=switch]").first().check();
-    await page.waitForSelector("#toast.on");
+    await page.waitForSelector("#toast.on:has-text('paused here')"); // not an older message that is still up
     const cfg = JSON.parse(readFileSync(join(tmp, "ts/config/config.json"), "utf8"));
     assert.deepEqual(cfg.upload_veto, ["prices"]);
     assert.ok(wowA && wowB);

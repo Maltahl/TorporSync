@@ -26,7 +26,11 @@ async function api(method, path, body) {
   const opt = { method, headers: {}, credentials: "same-origin" };
   if (method !== "GET") { opt.headers["Content-Type"] = "application/json"; opt.headers["X-CSRF"] = csrf; opt.body = JSON.stringify(body || {}); }
   let r;
-  try { r = await fetch(path, opt); } catch { throw new Closed("TorporSync is closed"); }
+  try { r = await fetch(path, opt); } catch (e) { // closed, or only this request was cut (a network change does that to loopback too): ask once more
+    await new Promise((ok) => setTimeout(ok, 1000));
+    if (await fetch("/api/ping", { credentials: "same-origin" }).catch(() => null)) throw e;
+    throw new Closed("TorporSync is closed");
+  }
   let data = null;
   try { data = await r.json(); } catch { /* no body */ }
   if (r.status === 401) { showExpired(); throw new Error("Session ended"); }
@@ -96,8 +100,7 @@ function route() {
 }
 
 function poll(fn, ms) {
-  let missed = 0; // one missed answer can be a busy computer
-  timer = setInterval(() => { if (document.visibilityState === "visible") fn().then(() => { missed = 0; }, (e) => { if (e instanceof Closed && ++missed > 1) showClosed(); }); }, ms);
+  timer = setInterval(() => { if (document.visibilityState === "visible") fn().catch((e) => { if (e instanceof Closed) showClosed(); }); }, ms);
 }
 
 // ---------------------------------------------------------------- Status
@@ -117,14 +120,14 @@ async function vStatus(main) {
     const link = (to, text) => h("a", { href: "#/" + to, text });
     const step = (ok, label, to) => h("li", {}, tag(ok ? "Done" : "To do", ok ? "good" : "warn"), to && !ok ? link(to, label) : label);
     const kids = [];
-    if (!hasWow || !s.linked || !s.running) {
+    if (!hasWow || !s.linked || !s.running || !s.last_up) {
       kids.push(h("div", { class: "card" }, h("h3", { text: "Getting started" }), h("ol", { class: "steps" },
-        step(hasWow, "Game folder", "folder"), step(s.linked, "Link this computer", "account"), step(s.running, "Running", null))));
+        step(hasWow, "Game folder", "folder"), step(s.linked, "Link this computer", "account"), step(s.running, "Running", null), step(!!s.last_up, "Start WoW (close it first if it is open), log in, then /reload or log out once", null))));
     }
     if (s.restart_needed) kids.push(h("div", { class: "card rail bad" }, h("p", { class: "state", text: "Restart TorporSync" }), h("p", { text: "You linked a different account while TorporSync was running. Close TorporSync and open it again so syncing uses the new link." })));
     kids.push(h("div", { class: "card rail " + kind },
       h("p", { class: "state", role: "status", "aria-live": "polite", text: state }),
-      kind === "good" ? h("p", { class: "hint", text: "You can close this page. TorporSync itself has to stay open while you play." }) : null,
+      kind === "good" ? h("p", { class: "hint", text: "You can close this page, but leave TorporSync running while you play. On Windows that is the black window behind it." }) : null,
       h("dl", { class: "rows" },
         h("dt", { text: "Last upload" }), h("dd", {}, when(s.last_up && s.last_up.at), s.last_up ? " " : "", s.last_up ? (s.last_up.ok ? tag(s.last_up.n + " sent", "good") : tag("failed", "error")) : null),
         h("dt", { text: "Last download" }), h("dd", {}, when(s.last_down && s.last_down.at), s.last_down ? " " : "", s.last_down ? (s.last_down.ok ? tag("ok", "good") : tag("failed", "error")) : null),
@@ -222,8 +225,8 @@ async function vAccount(main) {
   const linkBtn = h("button", { class: "btn primary", type: "button", text: "Link this computer" });
   const wait = (r) => {
     linkBtn.hidden = true; // pressed again it would ask for another code
-    out.replaceChildren(h("p", { text: "The guild site has opened in your browser. Check that it shows this code, then press Confirm link there:" }), h("p", { class: "state mono", text: r.code }),
-      h("p", { class: "hint" }, "Waiting for you. If the page did not open, ", h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", text: "open it here" }), "."),
+    out.replaceChildren(h("p", { text: "The guild site has opened in your browser. Check that it shows this code, then press Confirm link there:" }), h("p", { class: "linkcode mono", text: r.code }),
+      h("p", { class: "hint" }, "Waiting for you to press Confirm on the site... If the page did not open, ", h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", text: "open it here" }), "."),
       h("button", { class: "btn", type: "button", text: "Cancel", onclick: () => { stop(); linkBtn.hidden = false; out.replaceChildren(); } }));
     stop();
     poller = setInterval(async () => {
@@ -270,7 +273,7 @@ async function vPrivacy(main) {
     const cb = h("input", { type: "checkbox", role: "switch", checked: !!c.veto[k], "aria-label": "Pause " + label(k) + " on this computer", onchange: async () => {
       try { await api("POST", "/api/veto", { kind: k, on: cb.checked }); toast(cb.checked ? label(k) + " paused here." : label(k) + " resumes."); } catch (e) { cb.checked = !cb.checked; fail(e); }
     } });
-    return h("li", {}, h("label", { class: "switch" }, cb, h("span", {}, label(k), " ", h("span", { class: "hint mono", text: k }))));
+    return h("li", {}, h("label", { class: "switch" }, cb, h("span", {}, "Pause " + label(k), " ", h("span", { class: "hint mono", text: k }))));
   });
   main.replaceChildren(h("h2", { text: "Privacy" }),
     h("div", { class: "card" }, h("p", {}, "Your answers live in the game. ", h("strong", { text: "Change this in game: Settings > Privacy." }), " They are shown here read-only.")), ...accs,
