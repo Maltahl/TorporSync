@@ -41,7 +41,7 @@ fn put(o: &mut Map<String, Value>, k: &str, v: Option<&lua::Lv>, lo: i64, hi: i6
         Some(_) => { o.insert(k.into(), json!(int(v, lo, hi)?)); Some(()) }
     }
 }
-/// a clicked name that could be a player (a "-Realm" tail, a corpse) never leaves the machine
+/// a clicked name that could be a player (a "-Realm" tail, a corpse) never leaves the machine. Not for bosses: "Ghamoo-ra", "Crowd Pummeler 9-60"
 fn playerish(n: &str) -> bool {
     n.contains('-') || n.starts_with("Corpse of")
 }
@@ -69,7 +69,7 @@ fn run(r: &lua::Lv) -> Option<Value> {
     }
     let mut b = vec![];
     for x in list(r.get("b"), MAX_BOSSES) {
-        let (Some(bn), Some(k), Some(t)) = (text(x.get("n"), 2).filter(|n| !playerish(n)), int(x.get("k"), 1, MAX_BOSSES as i64), int(x.get("t"), 0, span)) else { continue };
+        let (Some(bn), Some(k), Some(t)) = (text(x.get("n"), 2).filter(|n| crate::up::short_name(n) == n), int(x.get("k"), 1, MAX_BOSSES as i64), int(x.get("t"), 0, span)) else { continue };
         let mut p = Map::from_iter([("n".into(), json!(bn)), ("k".into(), json!(k)), ("t".into(), json!(t))]);
         if put(&mut p, "m", x.get("m"), 1, 100_000).and(put(&mut p, "x", x.get("x"), XY.0, XY.1)).and(put(&mut p, "y", x.get("y"), XY.0, XY.1)).is_some() { b.push(Value::Object(p)) }
     }
@@ -170,6 +170,8 @@ mod tests {
         assert_eq!(r["l"], json!([{ "a": 291, "b": 292, "t": 600, "x": 5000, "y": 4000 }]), "an off-map link is dropped");
         assert_eq!(r["b"][1], json!({ "n": "Sneed", "k": 2, "t": 700 }));
         assert_eq!(r["b"].as_array().unwrap().len(), 2, "a player-like boss name stays home");
+        let hyphen = read(&SV.replace("Sneed", "Crowd Pummeler 9-60").replace("Rhahk'Zor", "Ghamoo-ra")).unwrap().1;
+        assert_eq!((hyphen[0]["b"][0]["n"].clone(), hyphen[0]["b"][1]["n"].clone()), (json!("Ghamoo-ra"), json!("Crowd Pummeler 9-60")), "two bosses have a hyphen; no player is one");
         assert_eq!(r["c"], json!([{ "n": "Defias Gunpowder", "m": 291, "x": 10, "y": 20 }]), "player-like and broken names stay home");
         assert_eq!(r["r"], json!([{ "id": 596, "v": "seen" }]));
     }

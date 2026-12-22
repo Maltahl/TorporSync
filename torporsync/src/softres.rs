@@ -130,11 +130,14 @@ fn upload_stored(v: &Value) -> i64 {
     v.get("stored").and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(0)
 }
 
-/// The raid/instance name softres.it publishes for a code (its `raid`, else its `instance` field), cleaned exactly like the guild
+/// The raids softres.it publishes for a code (the names in its `instances`; a `raid` or `instance` field if it ever has one), cleaned exactly like the guild
 /// server's parseRaid (server/softres.js): at most 40 chars, control chars and | stripped, trimmed. None when the JSON carries no
 /// usable name. The addon scopes the shared list to the raid it is in with it (Rolls.lua R.SRShared).
 pub fn raid_of(v: &Value) -> Option<String> {
-    let s = v.get("raid").or_else(|| v.get("instance"))?.as_str()?;
+    let s = match v["instances"].as_array().filter(|l| !l.is_empty()) {
+        Some(l) => l.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", "),
+        None => v.get("raid").or_else(|| v.get("instance"))?.as_str()?.to_string(),
+    };
     let t: String = s.chars().take(40).filter(|c| *c != '|' && !c.is_control()).collect();
     let t = t.trim().to_string();
     (!t.is_empty()).then_some(t)
@@ -395,5 +398,9 @@ mod tests {
         assert_eq!(raid_of(&json!({})), None);
         // raid wins over instance when both are present
         assert_eq!(raid_of(&json!({ "raid": "MC", "instance": "ZG" })).as_deref(), Some("MC"));
+        // what softres.it really answers (22 Dec 2026): neither, but the raids of the list. Every list came up without its raid, and the newest one counted in all of them
+        let real = json!({ "id": "Ab12Cd34", "edition": "forever", "faction": "alliance", "raid_date": null, "reserves": [],
+            "instances": [{ "id": 1, "slug": "onyxia", "name": "Onyxia's Lair", "slots": 40, "boss_order": ["onyxia"], "public": true }, { "id": 2, "slug": "hyjal", "name": "Hyjal Summit" }] });
+        assert_eq!(raid_of(&real).as_deref(), Some("Onyxia's Lair, Hyjal Summit"));
     }
 }

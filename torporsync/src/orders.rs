@@ -125,7 +125,7 @@ fn item(oid: &str, e: &lua::Lv) -> Option<Value> {
         "mat" => {
             let mut j = json!({ "oid": oid, "kind": "mat", "character": ch, "itemId": int(e.get("itemId"), 1.0, 1e7)?, "qty": int(e.get("qty"), 1.0, 1000.0)? });
             if let Some(p) = e.get("copperEach") { j["copperEach"] = json!(int(Some(p), 0.0, 1e9)?); }
-            if let Some(g) = gives(e.get("give")) { j["give"] = json!(g); }
+            if let Some(g) = gives(e.get("give").or_else(|| e.get("gives"))) { j["give"] = json!(g); }
             if let Some(p) = e.get("preferred") { j["preferred"] = json!(name(Some(p))?); }
             if let Some(n) = note(e.get("note")) { j["note"] = json!(n); }
             Some(j)
@@ -138,7 +138,7 @@ fn item(oid: &str, e: &lua::Lv) -> Option<Value> {
             let mut j = json!({ "oid": oid, "kind": "matcounter", "orderId": int(e.get("orderId"), 1.0, 1e12)? });
             let mut offer = false;
             if let Some(p) = e.get("copperEach") { j["copperEach"] = json!(int(Some(p), 0.0, 1e9)?); offer = true; }
-            if let Some(g) = gives(e.get("give")) && !g.is_empty() { j["give"] = json!(g); offer = true; }
+            if let Some(g) = gives(e.get("give").or_else(|| e.get("gives"))) && !g.is_empty() { j["give"] = json!(g); offer = true; }
             if let Some(p) = e.get("preferred") { j["preferred"] = json!(name(Some(p))?); }
             if let Some(n) = note(e.get("note")) { j["note"] = json!(n); }
             offer.then_some(j)
@@ -212,6 +212,15 @@ pub fn post_orders(api: &Api, dirs: &Dirs, wow: &Path, done: &mut HashSet<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_offered_for_materials_arrive_under_the_name_the_addon_writes() {
+        let sv = r#"TorporSimDB = { ["ordersOut"] = {
+            ["mat00001"] = { ["kind"] = "mat", ["char"] = "Ann Stone", ["t"] = 1, ["itemId"] = 2589, ["qty"] = 100, ["gives"] = { { ["itemId"] = 2592, ["qty"] = 10 } } },
+            ["matr0001"] = { ["kind"] = "matcounter", ["char"] = "Bo Vale", ["t"] = 2, ["orderId"] = 7, ["gives"] = { { ["itemId"] = 2592, ["qty"] = 7 } } } } }"#;
+        let l = outbox(&[sv.into()]);
+        assert_eq!(l.iter().map(|x| x["give"].clone()).collect::<Vec<_>>(), vec![json!([{ "itemId": 2592, "qty": 10 }]), json!([{ "itemId": 2592, "qty": 7 }])], "Orders.lua writes `gives`: {l:?}");
+    }
 
     #[test]
     fn outbox_parses_valid_entries_oldest_first_and_drops_bad_ones() {
