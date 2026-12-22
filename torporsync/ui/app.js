@@ -103,6 +103,10 @@ function poll(fn, ms) {
   timer = setInterval(() => { if (document.visibilityState === "visible") fn().catch((e) => { if (e instanceof Closed) showClosed(); }); }, ms);
 }
 
+// linked again while it runs: what syncs still has the old link, and the site refuses that one. Also on the Account page, where the player is then
+const restart = (s) => s.restart_needed ? [h("div", { class: "card rail bad" }, h("p", { class: "state", text: "Restart TorporSync" }),
+  h("p", { text: "You linked this computer again while TorporSync was running. Close TorporSync and open it again: until then nothing syncs by itself." }))] : [];
+
 // ---------------------------------------------------------------- Status
 
 async function vStatus(main) {
@@ -124,7 +128,7 @@ async function vStatus(main) {
       kids.push(h("div", { class: "card" }, h("h3", { text: "Getting started" }), h("ol", { class: "steps" },
         step(hasWow, "Game folder", "folder"), step(s.linked, "Link this computer", "account"), step(s.running, "Running", null), step(!!s.last_up, "Start WoW (close it first if it is open), log in, then /reload or log out once", null))));
     }
-    if (s.restart_needed) kids.push(h("div", { class: "card rail bad" }, h("p", { class: "state", text: "Restart TorporSync" }), h("p", { text: "You linked a different account while TorporSync was running. Close TorporSync and open it again so syncing uses the new link." })));
+    kids.push(...restart(s));
     kids.push(h("div", { class: "card rail " + kind },
       h("p", { class: "state", role: "status", "aria-live": "polite", text: state }),
       kind === "good" ? h("p", { class: "hint", text: "You can close this page, but leave TorporSync running while you play. On Windows that is the black window behind it." }) : null,
@@ -251,11 +255,11 @@ async function vAccount(main) {
     try { await api("POST", "/api/unlink"); toast("Unlinked."); route(); } catch (e) { fail(e); }
   } });
   const site = h("input", { type: "text", class: "mono", id: "site", "aria-label": "Site address", value: s.site, spellcheck: "false" });
-  main.replaceChildren(h("h2", { text: "Account" }),
+  main.replaceChildren(h("h2", { text: "Account" }), ...restart(s),
     h("div", { class: "card rail " + (s.linked ? "good" : "gold") },
       h("p", { class: "state", text: s.linked ? "Linked" : "Not linked" }),
       s.linked ? h("dl", { class: "rows" }, h("dt", { text: "Account" }), h("dd", { text: s.account.name || "your aggro.torpor.dk account" }), h("dt", { text: "Token" }), h("dd", { class: "mono", text: s.account.token_hint })) : h("p", { text: "Linking lets TorporSync send your characters to your guild's site and fetch the guild addon." }),
-      s.linked ? h("p", { class: "hint" }, s.guild_build ? "The TorporSim addon is in your game and stays up to date. Your character goes up when you log out or type /reload." :
+      s.linked && !s.restart_needed ? h("p", { class: "hint" }, s.guild_build ? "The TorporSim addon is in your game and stays up to date. Your character goes up when you log out or type /reload." :
         "TorporSync is putting the TorporSim addon in your game now. Then start the game (close it first if it is open) and log in once. ", s.guild_build ? null : h("a", { href: "#/status", text: "Follow it on Status" })) : null,
       h("div", { class: "actions" }, s.linked ? unlink : linkBtn), out),
     h("details", { class: "card" }, h("summary", { text: "Advanced: site address" }),
