@@ -121,7 +121,9 @@ impl Dirs {
         Dirs { config: p.join("config"), data: p.join("data") }
     }
     pub fn load(&self) -> Config {
-        fs::read_to_string(self.config.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let mut c: Config = fs::read_to_string(self.config.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        c.wow = c.wow.filter(|w| !crate::discover::other_flavour(w)); // up to 0.6.4 a _retail_ folder could be saved: as if none was chosen yet
+        c
     }
     pub fn save(&self, c: &Config) -> Result<()> {
         fs::create_dir_all(&self.config)?;

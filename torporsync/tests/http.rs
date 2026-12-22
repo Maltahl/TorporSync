@@ -1428,3 +1428,23 @@ fn pvp_lists_of_two_accounts_go_up_as_one_set() {
     torporsync::pvplists::post_pvplists(&api, &d, t.path());
     assert_eq!(bodies().len(), 1, "a file that cannot be read now does not cost its entries");
 }
+
+// review 7: Windows names the game version installed last, so "World of Warcraft/_retail_" was taken for Forever (and saved)
+#[test]
+fn another_versions_folder_is_never_taken_for_forever() {
+    use torporsync::{config::Config, discover::{self, Env, Os}};
+    let t = tempfile::tempdir().unwrap();
+    let wow = t.path().join("World of Warcraft");
+    for f in ["_retail_", "_classic_era_", "_ptr_", "_forever_"] { fs::create_dir_all(wow.join(f).join("Interface/AddOns")).unwrap() }
+    for f in ["_retail_", "_classic_era_", "_ptr_"] { assert_eq!(discover::resolve(&wow.join(f)), None, "{f}") }
+    assert_eq!(discover::resolve(&wow), Some(wow.join("_forever_")));
+    let env = Env { registry: vec![wow.join("_retail_")], ..Default::default() };
+    assert_eq!(discover::find_all(Os::Windows, &env).into_iter().map(|c| c.0).collect::<Vec<_>>(), [wow.join("_forever_")]);
+    // what 0.6.4 saved: as if no folder was chosen yet; every other setting stays
+    let d = Dirs::under(t.path());
+    d.save(&Config { wow: Some(wow.join("_retail_")), upload_veto: vec!["prices".into()], ..Default::default() }).unwrap();
+    assert_eq!((d.load().wow, d.load().upload_veto), (None, vec!["prices".to_string()]));
+    // a Forever folder that is only missing right now (a drive not mounted yet) is kept
+    d.save(&Config { wow: Some(t.path().join("usb/_forever_")), ..Default::default() }).unwrap();
+    assert!(d.load().wow.is_some());
+}

@@ -195,9 +195,15 @@ pub fn find_all(os: Os, env: &Env) -> Vec<(PathBuf, Source)> {
     out
 }
 
-/// A folder is "the flavour folder" when it has Interface/AddOns; accepts the flavour folder itself or the WoW root above it.
+/// The folder of another game version: the game names them all alike (`_retail_`, `_classic_era_`, `_ptr_`, ...), only `_forever_` and its test versions are ours.
+pub fn other_flavour(p: &Path) -> bool {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    n.len() > 2 && n.starts_with('_') && n.ends_with('_') && !n.starts_with("_forever")
+}
+
+/// A folder is "the flavour folder" when it has Interface/AddOns; accepts the flavour folder itself or the WoW root above it, never another game version's.
 pub fn resolve(p: &Path) -> Option<PathBuf> {
-    [p.to_path_buf(), p.join("_forever_")].into_iter().find(|c| c.join("Interface").join("AddOns").is_dir())
+    [p.to_path_buf(), p.join("_forever_")].into_iter().find(|c| !other_flavour(c) && c.join("Interface").join("AddOns").is_dir())
 }
 
 pub fn find(os: Os, env: &Env) -> Option<PathBuf> {
@@ -241,13 +247,9 @@ pub fn validate_with(path: &Path, guild_build: Option<&str>, probe: bool) -> (Op
     if !path.is_dir() {
         return (None, vec![problem("missing", "error", "That folder does not exist.")]);
     }
-    // a flavour folder of the other game versions is never "Forever", even though it has Interface/AddOns
-    let own = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let resolved = if OTHER_FLAVOURS.contains(&own.as_str()) { None } else { resolve(path) };
-    let Some(f) = resolved else {
+    let Some(f) = resolve(path) else {
         let other = [path.to_path_buf()].into_iter().chain(OTHER_FLAVOURS.iter().map(|o| path.join(o))).find_map(|c| {
-            let n = c.file_name()?.to_string_lossy().to_string();
-            (OTHER_FLAVOURS.contains(&n.as_str()) && c.join("Interface/AddOns").is_dir()).then_some(n)
+            (other_flavour(&c) && c.join("Interface/AddOns").is_dir()).then(|| c.file_name().unwrap_or_default().to_string_lossy().to_string())
         });
         return (None, vec![match other {
             Some(n) => Problem { code: "wrong_flavour", level: "error", text: format!("This is a {n} install, not WoW: Forever.") },
