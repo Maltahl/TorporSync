@@ -205,6 +205,7 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     await page.waitForSelector(".state");
     await page.click("#sync");
     await page.waitForFunction(() => /Last upload/.test(document.querySelector("main")?.textContent || "") && /\d+ sent/.test(document.querySelector("main")?.textContent || ""), null, { timeout: 30000 });
+    await page.waitForFunction(() => document.querySelector("#sync").textContent === "Sync now"); // then the page is drawn once more: not while the log filter below is typed
     await page.screenshot({ path: join(OUT, "flow-sync-done.png") });
 
     // log filter
