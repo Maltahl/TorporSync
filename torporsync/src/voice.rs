@@ -1,6 +1,6 @@
 //! Optional spoken answers. The game caches a sound file after its first play, so 60 pre-shipped silent oggs
 //! (TorporSim/Voice/slot01..60.ogg) are overwritten one by one: a slot that was handed out is never written again this
-//! session (kept across sessions: the client caches a played sound, so a /reload must not reuse a slot; text only once all 60 are used). Needs `piper` + a voice model (config `piper_model`) and `ffmpeg`;
+//! session (kept across sessions: the client caches a played sound, so a /reload must not reuse a slot; text only once all 60 are used, until a day after the last one). Needs `piper` + a voice model (config `piper_model`) and `ffmpeg`;
 //! without them answers are text only.
 use crate::{config::{Config, State}, fsx};
 use anyhow::{Context, Result, bail};
@@ -12,10 +12,14 @@ pub fn slot_file(addons: &Path, n: u8) -> PathBuf {
     addons.join("TorporSim").join("Voice").join(format!("slot{n:02}.ogg"))
 }
 
-/// The next slot never handed out this session, marked as used (released again with `release` when nothing was written).
+/// The next slot never handed out, marked as used (released again with `release` when nothing was written). Once all are used they come back a day after
+/// the last one: the game it was played in is closed by then, and with it the client's copy of the sound.
 pub fn reserve(st: &mut State) -> Option<u8> {
+    let now = crate::ratings::now_secs() as u64;
+    if st.voice_used.len() >= SLOTS as usize && now.saturating_sub(st.voice_last) > 24 * 3600 { st.voice_used.clear() }
     let n = (1..=SLOTS).find(|n| !st.voice_used.contains(n))?;
     st.voice_used.push(n);
+    st.voice_last = now;
     Some(n)
 }
 pub fn release(st: &mut State, n: u8) {
@@ -108,6 +112,17 @@ mod tests {
         let mut s2 = State { voice_used: vec![1, 2, 4], ..Default::default() };
         assert_eq!(reserve(&mut s2), Some(3), "a gap is reused only if it was never handed out");
         assert_eq!(reserve(&mut s2), Some(5));
+    }
+
+    #[test]
+    fn used_slots_come_back_a_day_after_the_last_one() {
+        let mut st = State { voice_used: (1..=SLOTS).collect(), voice_last: crate::ratings::now_secs() as u64 - 3600, ..Default::default() };
+        assert_eq!(reserve(&mut st), None, "the game may still hold the played sounds");
+        st.voice_last -= 24 * 3600;
+        assert_eq!(reserve(&mut st), Some(1), "John was silent for good after 60 answers");
+        assert_eq!(reserve(&mut st), Some(2));
+        let mut old = State { voice_used: (1..=SLOTS).collect(), ..Default::default() }; // up to 0.6.4 no time was kept
+        assert_eq!(reserve(&mut old), Some(1));
     }
 
     #[test]

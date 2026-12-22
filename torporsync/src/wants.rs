@@ -48,7 +48,7 @@ pub fn sync(api: &Api, dirs: &Dirs, addons: &Path) -> Result<usize> {
     Ok(s.len())
 }
 
-fn denied(e: &anyhow::Error) -> bool { let m = e.to_string(); m.starts_with("HTTP 401") || m.starts_with("HTTP 403") }
+pub(crate) fn denied(e: &anyhow::Error) -> bool { let m = e.to_string(); m.starts_with("HTTP 401") || m.starts_with("HTTP 403") }
 
 fn forget(dirs: &Dirs, addons: &Path) {
     let _ = std::fs::remove_file(dirs.data.join(FILE));

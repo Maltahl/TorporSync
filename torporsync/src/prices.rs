@@ -326,7 +326,10 @@ pub fn master_lua(v: &Value) -> Result<String> {
 
 /// Fetch the master and write it (and the data-dir copy). -> bytes written
 pub fn sync_master(api: &Api, dirs: &Dirs, addons: &Path) -> Result<usize> {
-    let s = master_lua(&api.prices_master()?)?;
+    let v = api.prices_master().inspect_err(|e| if crate::wants::denied(e) { // not a member (any more): the guild's prices go too
+        for d in [dirs.data.clone(), addons.join(crate::down::ADDON)] { let _ = std::fs::remove_file(d.join(FILE)); }
+    })?;
+    let s = master_lua(&v)?;
     fsx::write_atomic(&dirs.data.join(FILE), s.as_bytes())?;
     restore(dirs, addons)?;
     Ok(s.len())

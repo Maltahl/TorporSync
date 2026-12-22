@@ -58,7 +58,9 @@ pub struct State {
     pub session: Option<String>,
     pub used_slots: Vec<u8>,
     #[serde(default)]
-    pub voice_used: Vec<u8>, // voice slots handed out this session (never written twice)
+    pub voice_used: Vec<u8>, // voice slots handed out (voice.rs: they come back a day after the last one)
+    #[serde(default)]
+    pub voice_last: u64, // when the last one was, unix seconds
     #[serde(default)]
     pub asks: Vec<Ask>, // questions of this session waiting for their answer
     #[serde(default)]

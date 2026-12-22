@@ -62,10 +62,10 @@ fn clean_note(t: Option<&str>) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    if s.chars().count() > MAX_NOTE || s.chars().any(|c| c.is_control() || c == '|') {
+    if s.chars().count() > MAX_NOTE || s.chars().any(char::is_control) {
         return None;
     }
-    Some(s.to_string())
+    Some(s.replace('|', "/")) // "|" starts a colour code or a link in the game
 }
 
 fn clean_needs(v: Option<&[String]>) -> Option<Vec<String>> {
@@ -409,6 +409,13 @@ mod tests {
 
         // Half-written file -> None
         assert_eq!(read("TorporSimDB = { broken", now), None);
+    }
+
+    #[test]
+    fn a_bar_in_a_note_does_not_lose_the_post() {
+        let v = json!({ "at": 1, "posts": [{ "id": 1, "n": "Ann Stone", "dungeon": "Deadmines", "role": "healer", "note": "1|2 groups tonight", "at": 1, "src": "site" }] });
+        let s = lfg_lua(&v).unwrap();
+        assert!(s.contains("1/2 groups tonight"), "a \"|\" starts a colour code in the game: {s}");
     }
 
     #[test]

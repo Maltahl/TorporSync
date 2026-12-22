@@ -547,18 +547,45 @@ fn runs_403_skips_that_character_for_the_session() {
 }
 
 #[test]
-fn site_updates_keep_26_so_every_kind_with_8_market_chunks_reaches_the_addon() {
-    // the server's whole set can be 26 updates (17 kinds, market, mkt1..mkt8): a 16 cap cut mkt5..mkt8 every time
-    let ups: Vec<String> = (0..30).map(|i| format!("0123456789abcdef.sig{i}.json{i}")).collect();
+fn site_updates_keep_40_so_every_kind_and_every_part_reaches_the_addon() {
+    // the server's set: 17 kinds, the market in 9, and from 4.28.4 on sign-ups, orders and loot in parts. A lower cap cuts the last ones every time
+    let ups: Vec<String> = (0..45).map(|i| format!("0123456789abcdef.sig{i}.json{i}")).collect();
     let body = serde_json::json!({ "updates": ups.iter().map(|p| serde_json::json!({ "kind": "x", "ts": 1, "payload": p })).collect::<Vec<_>>() }).to_string();
     let m = mock(move |r| if r.1.starts_with("/api/sync/updates") { (200, json(&body)) } else { (404, vec![]) });
     let got = Api::new(&m.base, Some("t".into())).updates().unwrap();
-    assert_eq!(got, ups[..26]);
+    assert_eq!(got, ups[..40]);
     let t = tempfile::tempdir().unwrap();
     fs::create_dir(t.path().join(down::ADDON)).unwrap();
     inbox::write_sync_with(t.path(), &[], Some(&ups)).unwrap();
     let s = fs::read_to_string(t.path().join(down::ADDON).join("Sync.lua")).unwrap();
-    assert!(s.contains("\"0123456789abcdef.sig25.json25\"") && !s.contains("sig26"), "{s}");
+    assert!(s.contains("\"0123456789abcdef.sig39.json39\"") && !s.contains("sig40"), "{s}");
+}
+
+/// Sync.lua is fetched every 10 minutes, not only when the game wrote its file: what the officers changed in the afternoon is there at the evening's login.
+/// Who left the guild (403) or was unlinked (401) keeps none of it; a site that is down changes nothing.
+#[test]
+fn the_guilds_updates_stay_fresh_and_go_when_the_member_goes() {
+    let say = Arc::new(Mutex::new((200u16, r#"{"updates":[{"kind":"raids","ts":1,"payload":"0123456789abcdef.sig.one"}]}"#.to_string())));
+    let s2 = say.clone();
+    let m = mock(move |r| if r.1.starts_with("/api/sync/updates") || r.1.starts_with("/api/sync/prices/master") { let s = s2.lock().unwrap(); (s.0, json(&s.1)) } else { (404, vec![]) });
+    let t = tempfile::tempdir().unwrap();
+    let (d, guild) = (Dirs::under(t.path()), run::addons(t.path()).join(down::ADDON));
+    fs::create_dir_all(&guild).unwrap();
+    let (api, sync) = (Api::new(&m.base, Some("t".into())), || fs::read_to_string(guild.join("Sync.lua")).unwrap());
+    run::refresh_sync(&api, &d, t.path());
+    assert!(sync().contains("sig.one"));
+    say.lock().unwrap().1 = r#"{"updates":[{"kind":"raids","ts":2,"payload":"0123456789abcdef.sig.two"}]}"#.into();
+    run::refresh_sync(&api, &d, t.path());
+    assert!(sync().contains("sig.two") && !sync().contains("sig.one"), "asked again though the last answer is a second old");
+    *say.lock().unwrap() = (503, String::new());
+    run::refresh_sync(&api, &d, t.path());
+    assert!(sync().contains("sig.two"), "the site is down: nothing goes");
+    for f in [guild.join("PriceMaster.lua"), d.data.join("PriceMaster.lua")] { fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, "x = 1").unwrap(); }
+    *say.lock().unwrap() = (403, r#"{"error":"forbidden","message":"Needs the guild"}"#.into());
+    run::refresh_sync(&api, &d, t.path());
+    assert!(!sync().contains("sig."), "{}", sync());
+    assert!(torporsync::prices::sync_master(&api, &d, &run::addons(t.path())).is_err());
+    assert!(!guild.join("PriceMaster.lua").exists() && !d.data.join("PriceMaster.lua").exists(), "the guild's prices too");
 }
 
 #[test]

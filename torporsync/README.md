@@ -16,7 +16,7 @@ In the game type `/tsimphone on` (`/tsimphone test` queues a test). TorporSim th
 
 ## Voice (optional)
 Answers can be spoken: install [Piper](https://github.com/rhasspy/piper) and `ffmpeg`, then set the voice model in the config file (`torporsync status` shows where the data lives; the config is `config.json` in the OS config dir under `torporsync`):
-`{"piper_model": "/path/to/voice.onnx", "piper": "/path/to/piper"}` (`piper` only when it is not on PATH). Each answer is written into one of 60 pre-shipped ogg slots in `AddOns/TorporSim/Voice` (a slot is used once per game session); `/reload` gives them back. Without these, answers are text only. In the addon the option "John speaks" (`johnSpeaks`) turns the playback off.
+`{"piper_model": "/path/to/voice.onnx", "piper": "/path/to/piper"}` (`piper` only when it is not on PATH). Each answer is written into one of 60 pre-shipped ogg slots in `AddOns/TorporSim/Voice` (each is used once, because the game keeps a sound it has played); after 60 answers the slots come back a day after the last one. Without these, answers are text only. In the addon the option "John speaks" (`johnSpeaks`) turns the playback off.
 
 ## Config backup (F336)
 `torporsync backup [addon...]` copies TorporSim's SavedVariables (plus addons you name once, e.g. `backup Bagnon`; `--forget Bagnon` drops one) into the data folder's `backups/`. It runs only while WoW is closed (the game writes these files at logout), keeps the last 10 and skips a copy when nothing changed; `torporsync run` takes one at start when the game is closed. `torporsync restore` lists them, `torporsync restore N` shows the files, asks for `yes`, backs up the current files first and puts them back. Nothing is uploaded.

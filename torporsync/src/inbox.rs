@@ -89,6 +89,8 @@ pub fn write_sync_lists(addons: &Path, new_acked: &[String], updates: Option<&[S
     if !d.is_dir() {
         return Ok(());
     }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // the file is read, changed and written: two threads at once would lose an `acked`
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut acked: Vec<String> = vec![];
     let mut kept: Vec<String> = vec![];
     let mut kept_lists: Option<String> = None;

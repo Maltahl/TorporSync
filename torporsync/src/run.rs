@@ -43,12 +43,23 @@ fn write_sync(api: &Api, dirs: &Dirs, wow: &Path, acked: &[String], fresh: bool)
         }
         due
     };
-    let ups = if due { api.updates().map_err(|e| dirs.log(&format!("site updates: {e}"))).ok() } else { None };
+    let ups = match due.then(|| api.updates()) {
+        Some(Err(e)) => {
+            dirs.log(&format!("site updates: {e}"));
+            crate::wants::denied(&e).then(Vec::new) // not a member (any more) or unlinked: no raid, order or loot note of the guild stays on this computer
+        }
+        u => u.and_then(Result::ok),
+    };
     // the member's own Shopping / Plan-to-sell lists (mylists.rs), on the same schedule; a failed fetch keeps the file's
     let lists = if due { crate::mylists::fetch(api).map_err(|e| dirs.log(&format!("my lists: {e}"))).ok() } else { None };
     // the member's playstyle + mount goal ticks (me.rs), same schedule; a failed fetch keeps the file's
     let me = if due { crate::me::fetch(api).map_err(|e| dirs.log(&format!("playstyle / mount goal: {e}"))).ok() } else { None };
     inbox::write_sync_lists(&addons(wow), acked, ups.as_deref(), lists.as_deref(), me.as_deref())
+}
+
+/// Sync.lua again with what the site has now (every 10 minutes; the game reads it at the next login or /reload)
+pub fn refresh_sync(api: &Api, dirs: &Dirs, wow: &Path) {
+    if let Err(e) = write_sync(api, dirs, wow, &[], true) { dirs.log(&format!("site updates: {e}")) }
 }
 
 /// F336: a config backup each time TorporSync starts while the game is closed (unchanged files make no new copy).
@@ -115,6 +126,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
                 Err(e) => dirs.log(&format!("guild lfg: {e}")),
             }
             thread::sleep(Duration::from_secs(10 * 60));
+            refresh_sync(&api, &dirs, &wow); // raids, sign-ups, orders: without it the next login shows the site as it was when the game last wrote its file
         }));
     }
     {
