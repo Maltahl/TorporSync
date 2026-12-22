@@ -49,7 +49,7 @@ pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
     }
     let done = |key: &str, val: u64| { let _ = dirs.update_state(|st| { st.route_sent.remove(SENT); st.route_sent.remove(FORGOT); st.route_sent.insert(key.into(), val); }); };
     if !yes {
-        if !up::withdrawn(&files, "errors") || dirs.load_state().route_sent.contains_key(FORGOT) { return }
+        if dirs.load_state().route_sent.contains_key(FORGOT) || !up::withdrawn(&files, "errors") { return }
         match api.errors_forget() {
             Ok(_) => done(FORGOT, 1),
             Err(e) if e.to_string().contains("HTTP 403") => done(FORGOT, 1),

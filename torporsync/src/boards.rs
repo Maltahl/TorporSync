@@ -86,7 +86,7 @@ pub fn post_boards(api: &Api, dirs: &Dirs, wow: &Path) {
             if crate::config::vetoed(&dirs.load(), key) { continue } // UI "Pause on this computer"
             let (sent_key, mark) = (format!("{kind}|{file}"), format!("forgot|{kind}|{src}"));
             if !yes {
-                if up::consent(text, key) != Some(false) || !up::withdrawn(&files, key) || dirs.load_state().board_sent.contains_key(&mark) { continue }
+                if dirs.load_state().board_sent.contains_key(&mark) || up::consent(text, key) != Some(false) || !up::withdrawn(&files, key) { continue }
                 match api.boards_forget(kind) {
                     Ok(_) => { let _ = dirs.update_state(|st| { st.board_sent.remove(&sent_key); st.board_sent.insert(mark.clone(), 1); }); dirs.log(&format!("boards: {kind} sharing is off, the guild server forgot it")) }
                     Err(e) if e.to_string().contains("HTTP 403") => { let _ = dirs.update_state(|st| { st.board_sent.insert(mark.clone(), 1); }); }

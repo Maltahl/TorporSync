@@ -106,7 +106,7 @@ pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
     let sent = dirs.load_state().lfg_sent;
     let save = |key: &str, h: u64| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with("pvp-forgot")); st.lfg_sent.insert(key.into(), h); }); };
     if bodies.is_empty() {
-        if !up::withdrawn(&files, "pvplists") || sent.contains_key(FORGOT) { return }
+        if sent.contains_key(FORGOT) || !up::withdrawn(&files, "pvplists") { return }
         match api.pvplists_forget() {
             Ok(_) => { save(FORGOT, 1); dirs.log("pvplists: sharing is off, the guild server removed your PvP list entries") }
             Err(e) if e.to_string().contains("HTTP 403") => { save(FORGOT, 1); dirs.log(&format!("pvplists forget: {e} (not asked again)")) }
@@ -115,12 +115,12 @@ pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
         return;
     }
     if sent.contains_key(FORGOT) { let _ = dirs.update_state(|st| st.lfg_sent.remove(FORGOT)); } // a new Yes: the next No counts again
-    // the set replaces the last one: without this file's entries the server would forget them
-    if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("pvplists: {} cannot be read now, nothing is sent until it can", p.display())) }
     let body = union(bodies);
     let h = up::hash(&body.to_string());
     let empty = ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none();
     if sent.get(SENT) == Some(&h) || (empty && !sent.keys().any(|k| k.starts_with("pvp|"))) { return } // unchanged, or nothing yet and never sent anything
+    // the set replaces the last one: without this file's entries the server would forget them
+    if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("pvplists: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.pvplists_post(&body) {
         Ok(_) => { save(SENT, h); dirs.log("pvplists: your PvP list entries synced with the guild site") }
         Err(e) => dirs.log(&format!("pvplists upload: {e}")),

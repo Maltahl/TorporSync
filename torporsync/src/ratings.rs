@@ -72,7 +72,7 @@ pub fn read(text: &str, now: i64) -> Option<(bool, String, String, Vec<Value>)> 
 
 fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-/// Send the shared ratings of every consenting SavedVariables file as ONE set (the server keeps one set per account, so two WoW accounts must not replace
+/// Send the shared ratings of every consenting SavedVariables file as ONE set (the server keeps one set per computer, so two WoW accounts must not replace
 /// each other's), when it changed; forget on the server once after an explicit No (up::withdrawn). Errors are logged, tried again next pass.
 pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "ratings") { return; } // UI "Pause on this computer"
@@ -86,7 +86,7 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     }
     let mark = "forgot|all".to_string();
     if !any_yes {
-        if !up::withdrawn(&files, "ratings") || dirs.load_state().rating_sent.contains_key(&mark) { return }
+        if dirs.load_state().rating_sent.contains_key(&mark) || !up::withdrawn(&files, "ratings") { return }
         let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.rating_sent.retain(|_, _| false); st.rating_sent.insert(mark.clone(), 1); }); };
         match api.ratings_forget() {
             Ok(_) => done("ratings: sharing is off, the guild server forgot them"),
@@ -97,8 +97,6 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     }
     if dirs.load_state().rating_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.rating_sent.remove(&mark)); }
     if me.is_empty() { return } // no rating character named yet: nothing to attribute the set to
-    // the set replaces the last one: without this file's ratings the server would forget them
-    if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("ratings: {} cannot be read now, nothing is sent until it can", p.display())) }
     // one rating per (player, realm): the newest edit wins across files
     all.sort_by_key(|r| -r["at"].as_i64().unwrap_or(0));
     let mut seen = std::collections::HashSet::new();
@@ -109,6 +107,8 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     let state = dirs.load_state();
     if state.rating_sent.get("all") == Some(&h) { return }
     if all.is_empty() && !state.rating_sent.contains_key("all") { return } // never shared anything: nothing to replace
+    // the set replaces the last one: without this file's ratings the server would forget them
+    if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("ratings: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.ratings(&body) {
         Ok(_) => {
             let _ = dirs.update_state(|st| { st.rating_sent.insert("all".into(), h); });

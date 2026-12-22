@@ -70,7 +70,7 @@ pub fn post_duels(api: &Api, dirs: &Dirs, wow: &Path) {
     let any_yes = accts.iter().any(|a| verdict(a) == Some(true));
     let mark = "duels-forgot".to_string();
     if !any_yes {
-        if up::withdrawn(&up::account_files(wow), "pvpladder") && !dirs.load_state().lfg_sent.contains_key(&mark) {
+        if !dirs.load_state().lfg_sent.contains_key(&mark) && up::withdrawn(&up::account_files(wow), "pvpladder") {
             match api.duels_forget() {
                 Ok(_) => { dirs.log("duels: sharing is off, the guild server removed your duel lines"); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }
                 Err(e) if e.to_string().contains("HTTP 403") => { dirs.log(&format!("duels forget: {e} (not asked again)")); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }

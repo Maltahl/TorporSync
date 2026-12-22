@@ -110,7 +110,7 @@ pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
         // sharing it (lost state.json, reinstall, moved folder, another install); "forgot|<src>" marks it done, a new Yes clears it
         let mark = format!("forgot|{src}");
         if !yes {
-            if up::consent(&text, "farms") != Some(false) || dirs.load_state().farm_sent.contains_key(&mark) { continue }
+            if dirs.load_state().farm_sent.contains_key(&mark) || up::consent(&text, "farms") != Some(false) { continue }
             let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.farm_sent.remove(&file); st.farm_sent.insert(mark.clone(), 1); }); };
             match api.farms_forget(&src) {
                 Ok(_) => done("farms: sharing is off, the guild server forgot them"),

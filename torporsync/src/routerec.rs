@@ -121,7 +121,7 @@ pub fn post_routes(api: &Api, dirs: &Dirs, wow: &Path) {
         let (file, src) = (p.display().to_string(), farms::src_of(&p));
         let mark = format!("forgot|{src}");
         if !yes {
-            if up::consent(&text, "routes") != Some(false) || dirs.load_state().route_sent.contains_key(&mark) { continue }
+            if dirs.load_state().route_sent.contains_key(&mark) || up::consent(&text, "routes") != Some(false) { continue }
             let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.route_sent.remove(&file); st.route_sent.insert(mark.clone(), 1); }); };
             match api.routes_forget(&src) {
                 Ok(_) => done("routes: sharing is off, the guild server forgot them"),
