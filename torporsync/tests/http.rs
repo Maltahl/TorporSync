@@ -506,7 +506,7 @@ fn a_signup_for_a_moved_raid_is_sent_again() {
 
 fn runs_sv(n: usize, from: i64) -> String {
     let r: Vec<String> = (0..n).map(|i| format!(r#"{{ ["id"] = "dm-{w}", ["inst"] = "dm", ["title"] = "Deadmines", ["when"] = {w}, ["dur"] = 900, ["bosses"] = 6, ["deaths"] = 0, ["flawless"] = false, ["src"] = "ts", ["slots"] = {{ {{ ["name"] = "Ann Bo", ["class"] = "SHAMAN" }} }} }}"#, w = from + i as i64)).collect();
-    format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-Bo"] = {{ ["runs"] = {{ {} }}, ["trophies"] = {{ {{ ["id"] = "t1", ["name"] = "Cup", ["when"] = 50 }} }} }} }} }}"#, r.join(", "))
+    format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-Bo"] = {{ ["runs"] = {{ {} }}, ["trophies"] = {{ {{ ["id"] = "t1", ["name"] = "Cup", ["when"] = 50 }}, {{ ["id"] = "t1", ["name"] = "Cup", ["when"] = 60 }} }} }} }} }}"#, r.join(", "))
 }
 
 #[test]
@@ -520,7 +520,7 @@ fn runs_batch_upload_only_new_trophies_once_and_survive_restart() {
         let log = m.log.lock().unwrap();
         let v: Vec<serde_json::Value> = log.iter().map(|r| serde_json::from_str(&r.3).unwrap()).collect();
         assert_eq!(v.iter().map(|x| x["runs"].as_array().unwrap().len()).collect::<Vec<_>>(), vec![200, 50]);
-        assert_eq!((v[0]["trophies"].as_array().unwrap().len(), v[1]["trophies"].as_array().unwrap().len()), (1, 0));
+        assert_eq!((v[0]["trophies"].as_array().unwrap().len(), v[1]["trophies"].as_array().unwrap().len()), (2, 0), "the same award in two runs is two trophies");
         assert_eq!(v[0]["char"], "Ann-Bo");
     }
     torporsync::runs::post_runs(&api, &d, t.path(), &mut st);

@@ -338,7 +338,7 @@ pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
         runs.sort_by_key(|x| x.0);
         runs.dedup_by(|a, b| a.1["id"] == b.1["id"]);
         trophies.sort_by_key(|x| x.0);
-        trophies.dedup_by(|a, b| a.1["id"] == b.1["id"]);
+        trophies.dedup_by(|a, b| a.0 == b.0 && a.1["id"] == b.1["id"]); // the same award won again is another trophy
         trophies.truncate(MAX_RUNS);
         let (mut i, mut first) = (0, true);
         while i < runs.len() || first {
