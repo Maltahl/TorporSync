@@ -27,9 +27,10 @@ fn full_name(s: &str) -> Option<String> {
     let ok = |x: &str| (2..=24).contains(&x.chars().count()) && x.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '-');
     (w.len() == 2 && w.iter().all(|x| ok(x))).then(|| w.join(" "))
 }
-fn realm(s: &str) -> bool {
-    let n = s.chars().count();
-    (2..=24).contains(&n) && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-')
+/// The rated player's realm as the site knows it: a ruleset, else "Forever" (the guild's own realm there). The Forever client names no realm, and up to 4.28.3 the
+/// addon saved the rater's surname here: as a realm it kept every rating apart from the others', and one with an accent was not sent at all.
+fn realm(s: Option<&str>) -> &str {
+    s.filter(|s| ["pvp", "pve", "rp-pvp", "rp-pve", "hardcore"].contains(&s.to_ascii_lowercase().as_str())).unwrap_or("Forever")
 }
 
 /// one stored rating -> the upload shape; None when it is not shared or out of bounds. `now` = unix seconds
@@ -38,7 +39,7 @@ fn one(x: &lua::Lv, now: i64) -> Option<Value> {
     let u = int(x.get("u"), -1, 1).filter(|u| *u != 0)?;
     let tg = int(x.get("tg"), 0, POS | NEG).filter(|t| if u > 0 { t & NEG == 0 } else { t & POS == 0 })?;
     let n = full_name(x.get("nm")?.str()?)?;
-    let g = x.get("rg")?.str().filter(|g| realm(g))?;
+    let g = realm(x.get("rg").and_then(|g| g.str()));
     let f = x.get("f")?.str().filter(|f| *f == "alliance" || *f == "horde")?;
     let w = x.get("w")?.num().filter(|w| (0.0..=1.0).contains(w))?;
     let e = int(x.get("e"), now - 180 * DAY, now + 300)?;
@@ -208,6 +209,16 @@ mod tests {
         let ctl = list.iter().find(|r| r["n"] == "Ctl Note").unwrap();
         assert!(ctl.get("note").is_none(), "a note with control characters is dropped, the rating stays");
         assert!(!json!(list).to_string().contains("private"), "a private note never goes up");
+    }
+
+    #[test]
+    fn a_surname_is_no_realm() {
+        // 4.28.3 on the live client: the rater's own surname stands where the realm belongs
+        for (saved, sent) in [("Furyvein", "Forever"), ("Østerby", "Forever"), ("?", "Forever"), ("Forever", "Forever"), ("RP-PvP", "RP-PvP"), ("PvP", "PvP")] {
+            let (_, _, _, list) = read(&sv("", true).replace("[\"rg\"] = \"PvP\"", &format!("[\"rg\"] = \"{saved}\"")), NOW).unwrap();
+            assert!(list.len() == 3 && list.iter().all(|r| r["g"] == sent), "{saved}: {list:?}");
+        }
+        assert_eq!(read(&sv("", true).replace("[\"rg\"] = \"PvP\", ", ""), NOW).unwrap().3.len(), 3, "none saved");
     }
 
     #[test]
