@@ -233,8 +233,8 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
                         dirs.log(&format!("softres {}: stored {stored}, rejected {rej} (the rest of the code is done)", q.code));
                     }
                 }
-                // 429/5xx/network: keep for the next run. Any other 4xx: the server refuses it for good, drop it.
-                Err(e) if e.downcast_ref::<Retryable>().is_some() => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
+                // 429/5xx/network, a revoked link: keep for the next run. Any other 4xx: the server refuses it for good, drop it.
+                Err(e) if e.downcast_ref::<Retryable>().is_some() || crate::api::unlinked(&e) => dirs.log(&format!("softres {}: kept for the next run: {e}", q.code)),
                 Err(e) => {
                     st.sr_done.insert(q.code.clone(), q.at);
                     d_done.push((q.code.clone(), q.at));

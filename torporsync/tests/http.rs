@@ -1824,6 +1824,28 @@ fn a_computer_that_was_silent_for_30_days_sends_it_once_more_too() {
     assert!(start(0).is_empty(), "once");
 }
 
+// ... and until TorporSync is restarted what runs still has the old link, which the site refuses (401). That is no answer about what was sent: the ladders of a scan, the
+// treasurer's bank log and a soft-reserve list were given up then, and did not go up with the new link either
+#[test]
+fn a_refused_link_gives_no_upload_up() {
+    let m = mock(|r| if r.1.starts_with("/api/raid/") { (200, sr_raid_json()) } else if r.2.as_deref() == Some("Bearer old") { (401, json(r#"{"error":"bad_token","message":"Unknown or revoked sync token"}"#)) } else { (200, json(r#"{"stored":1}"#)) });
+    let now = unix_now();
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true, ["duesbank"] = true }}, ["ver"] = {{ ["prices"] = 3 }} }}, ["srQueue"] = {{ {{ ["code"] = "QbY6DPKd", ["at"] = 100 }} }},
+        ["ah"] = {{ ["-Alliance"] = {{ ["full"] = true, ["at"] = {now}, ["dist"] = {{ [2592] = {{ 10, 5 }} }} }} }}, ["guildbank"] = {{ ["G-R"] = {{ ["log"] = {{ {{ ["t"] = {now}, ["k"] = "deposit", ["who"] = "Bo Vale", ["a"] = 300000 }} }} }} }} }}"#);
+    let (t, d) = accounts(&[("A", sv.as_bytes())]);
+    let pass = |token: &str| {
+        let api = Api::new(&m.base, Some(token.into()));
+        torporsync::prices::post_prices(&api, &d, t.path());
+        torporsync::dues::post_bank(&api, &d, t.path());
+        let acked = torporsync::softres::post_with(&api, &d, t.path(), &m.base).len();
+        (calls(&m).into_iter().filter(|c| c.starts_with("POST")).collect::<Vec<_>>(), acked)
+    };
+    let three = ["POST /api/sync/ah-ladder", "POST /api/sync/treasury", "POST /api/sync/softres"].map(String::from).to_vec();
+    assert_eq!(pass("old"), (three.clone(), 0));
+    assert_eq!(pass("new"), (three, 1), "the new link");
+    assert_eq!(pass("new"), (vec![], 0), "once");
+}
+
 // I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
 // says which one. And a book the site refuses for its realm went up again in full at every /reload
 #[test]

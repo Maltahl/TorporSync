@@ -70,7 +70,7 @@ pub fn post_bank(api: &Api, dirs: &Dirs, wow: &Path) {
         if dirs.load_state().board_sent.get(&key) == Some(&h) { continue }
         match api.treasury_bank(&body) {
             Ok(_) => { let _ = dirs.update_state(|st| { st.board_sent.insert(key.clone(), h); }); dirs.log(&format!("dues: {} bank lines sent to the treasury", lines.len())) }
-            Err(e) if denied(&e) => { let _ = dirs.update_state(|st| { st.board_sent.insert(key.clone(), h); }); dirs.log("dues: only a treasurer's TorporSync uploads the bank log (not asked again until it changes)") }
+            Err(e) if denied(&e) && !crate::api::unlinked(&e) => { let _ = dirs.update_state(|st| { st.board_sent.insert(key.clone(), h); }); dirs.log("dues: only a treasurer's TorporSync uploads the bank log (not asked again until it changes)") }
             Err(e) => dirs.log(&format!("dues bank upload: {e}")),
         }
     }

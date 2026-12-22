@@ -113,6 +113,10 @@ pub fn retry<T>(delays: &[Duration], mut f: impl FnMut() -> Result<T>) -> Result
 pub fn too_big(e: &anyhow::Error) -> bool {
     e.to_string().starts_with("HTTP 413")
 }
+/// The site does not take this link (HTTP 401): revoked, as when the computer is linked again while the program runs. That says nothing about what was sent: it waits for the new link
+pub fn unlinked(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("HTTP 401")
+}
 /// The bodies refused with a 413, by hash. Every uploader tries again on its next pass, and the same bytes would only be refused again.
 static TOO_BIG: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
