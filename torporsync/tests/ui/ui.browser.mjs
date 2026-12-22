@@ -216,6 +216,9 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     await page.waitForFunction(() => document.querySelector(".well").textContent === "Nothing logged yet.", null, { timeout: 10000 });
     await page.fill("#q", "linked");
     await page.waitForFunction(() => /linked/.test(document.querySelector(".well")?.textContent || ""), null, { timeout: 10000 });
+    await page.evaluate(() => dispatchEvent(new HashChangeEvent("hashchange"))); // drawn again, as at the end of Sync now
+    await page.waitForFunction(() => /linked/.test(document.querySelector(".well")?.textContent || ""), null, { timeout: 10000 });
+    assert.deepEqual(await page.evaluate(() => [document.querySelector("#q").value, document.activeElement?.id]), ["linked", "q"], "the filter stays, and the cursor in it");
 
     // a pause switch is saved
     await page.evaluate(() => { location.hash = "#/privacy"; });

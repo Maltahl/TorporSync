@@ -321,24 +321,27 @@ async function vChars(main) {
 
 // ---------------------------------------------------------------- Log
 
-let follow = true;
+let follow = true, logQ = ""; // the page is drawn again after Sync now: both stay as they were
 async function vLog(main) {
-  const filter = h("input", { type: "search", id: "q", "aria-label": "Filter the log", placeholder: "Filter" });
+  const typing = document.activeElement?.id === "q";
+  const filter = h("input", { type: "search", id: "q", "aria-label": "Filter the log", placeholder: "Filter", value: logQ });
   const well = h("div", { class: "well", tabindex: "0", role: "log", "aria-label": "TorporSync log" });
   let text = "";
   const draw = async () => {
-    const d = await get("/api/log?lines=500&q=" + encodeURIComponent(filter.value));
+    const q = logQ, d = await get("/api/log?lines=500&q=" + encodeURIComponent(q));
+    if (q !== logQ) return; // an answer to what stood there before
     text = d.lines.map((l) => (l.at ? new Date(l.at * 1000).toLocaleTimeString() + " " : "") + l.msg).join("\n");
     well.textContent = text || "Nothing logged yet.";
     if (follow) well.scrollTop = well.scrollHeight;
   };
   const fol = h("input", { type: "checkbox", role: "switch", checked: follow, onchange: () => { follow = fol.checked; if (follow) well.scrollTop = well.scrollHeight; } });
-  filter.addEventListener("input", () => draw().catch(fail));
+  filter.addEventListener("input", () => { logQ = filter.value; draw().catch(fail); });
   main.replaceChildren(h("h2", { text: "Log" }), h("div", { class: "card" },
     h("div", { class: "row" }, filter, h("label", { class: "switch" }, fol, "Follow"),
       h("button", { class: "btn", type: "button", text: "Copy", onclick: async () => { try { await navigator.clipboard.writeText(text); toast("Copied (secrets are hidden)."); } catch { toast("Select the text and copy it yourself.", true); } } }),
       h("button", { class: "btn", type: "button", text: "Open log folder", onclick: () => api("POST", "/api/open", { target: "log" }).catch(fail) })),
     well));
+  if (typing) filter.focus();
   await draw();
   poll(draw, 5000);
 }
