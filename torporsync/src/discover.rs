@@ -202,9 +202,10 @@ pub fn other_flavour(p: &Path) -> bool {
 }
 
 /// A folder is "the flavour folder" when it has Interface/AddOns; accepts the flavour folder itself or the WoW root above it, never another game version's.
-/// The `_forever_` inside comes first: the root can have an Interface/AddOns of its own from old times, where no game looks any more.
+/// With a `_forever_` inside only that one counts: the root can have an Interface/AddOns of its own from old times, where no game looks any more.
 pub fn resolve(p: &Path) -> Option<PathBuf> {
-    [p.join("_forever_"), p.to_path_buf()].into_iter().find(|c| !other_flavour(c) && c.join("Interface").join("AddOns").is_dir())
+    let inside = p.join("_forever_");
+    Some(if inside.is_dir() { inside } else { p.to_path_buf() }).filter(|c| !other_flavour(c) && c.join("Interface").join("AddOns").is_dir())
 }
 
 pub fn find(os: Os, env: &Env) -> Option<PathBuf> {
@@ -249,6 +250,9 @@ pub fn validate_with(path: &Path, guild_build: Option<&str>, probe: bool) -> (Op
         return (None, vec![problem("missing", "error", "That folder does not exist.")]);
     }
     let Some(f) = resolve(path) else {
+        if path.ends_with("_forever_") || path.join("_forever_").is_dir() {
+            return (None, vec![problem("no_addons", "error", "The _forever_ folder has no Interface/AddOns yet: start the game once and log in, then come back.")]);
+        }
         let other = [path.to_path_buf()].into_iter().chain(OTHER_FLAVOURS.iter().map(|o| path.join(o))).find_map(|c| {
             (other_flavour(&c) && c.join("Interface/AddOns").is_dir()).then(|| c.file_name().unwrap_or_default().to_string_lossy().to_string())
         });
@@ -338,6 +342,12 @@ mod tests {
         assert_eq!((resolve(root), resolve(&f), validate(root, None).0), (Some(f.clone()), Some(f.clone()), Some(f.clone())));
         assert_eq!(find(Os::Linux, &Env { saved: Some(root.into()), ..Default::default() }), Some(f.clone()), "the folder 0.6.4 saved then");
         for d in ["_retail_", "_classic_era_", "_ptr_"] { assert_eq!(resolve(&root.join(d)), None, "{d}") }
+        // Forever is installed, but was never started: the old folder is no better then, and nobody is told that this is a _retail_ install
+        fs::remove_dir_all(f.join("Interface")).unwrap();
+        for p in [root, &f] {
+            let (found, l) = validate(p, None);
+            assert!(found.is_none() && l.len() == 1 && l[0].text.contains("start the game once"), "{}: {found:?} {l:?}", p.display());
+        }
     }
 
     #[test]
