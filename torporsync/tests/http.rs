@@ -669,15 +669,15 @@ fn a_big_first_price_upload_resumes_after_a_429_instead_of_starting_over() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let b36 = |mut n: u64| { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o };
     let (a1, a2) = (b36(now - 7200), b36(now - 60));
-    let items: String = (1..=12000).map(|i| format!("[{i}] = {{ [\"r\"] = \"{a1},2s,32,5,0;{a2},2t,33,5,0;\" }},")).collect();
+    let items: String = (1..=5000).map(|i| format!("[{i}] = {{ [\"r\"] = \"{a1},2s,32,5,0;{a2},2t,33,5,0;\" }},")).collect();
     let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvP-Horde"] = {{ {items} }} }} }} }}"#);
     let (t, d, _) = trail_setup(&sv);
     let api = Api::new(&m.base, Some("tok".into()));
     torporsync::prices::post_prices(&api, &d, t.path()); // chunk 1 stored, chunk 2 refused
     let rows = |i: usize| { let l = m.log.lock().unwrap(); serde_json::from_str::<serde_json::Value>(&l[i].3).unwrap()["raw"].as_array().unwrap().len() };
-    assert_eq!((rows(0), rows(1)), (15000, 9000));
+    assert_eq!((rows(0), rows(1)), (6000, 4000));
     torporsync::prices::post_prices(&api, &d, t.path()); // goes on from the second scan, not from the start
-    assert_eq!(rows(2), 12000);
+    assert_eq!(rows(2), 5000);
     torporsync::prices::post_prices(&api, &d, t.path());
     assert_eq!(m.log.lock().unwrap().len(), 3, "all up: nothing more");
 }
@@ -1447,6 +1447,74 @@ fn another_versions_folder_is_never_taken_for_forever() {
     // a Forever folder that is only missing right now (a drive not mounted yet) is kept
     d.save(&Config { wow: Some(t.path().join("usb/_forever_")), ..Default::default() }).unwrap();
     assert!(d.load().wow.is_some());
+}
+
+/// the guild site as members reach it: its proxy (Caddy, deploy/compose.yaml) answers 413 to a body over 1,000,000 bytes
+fn behind_caddy() -> Mock { mock(|r| if r.3.len() > 1_000_000 { (413, vec![]) } else { (200, json("{}")) }) }
+fn b36(mut n: u64) -> String { let mut o = String::new(); while n > 0 { o.insert(0, std::char::from_digit((n % 36) as u32, 36).unwrap()); n /= 36; } o }
+fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }
+
+// review 8: a first price upload is up to 15000 raw and 15000 daily rows; the site refused such a body and it was sent again forever
+#[test]
+fn price_uploads_stay_under_the_sites_body_cap() {
+    let m = behind_caddy();
+    let (at, day, max) = (b36(unix_now() - 60), b36(unix_now() / 86400 - 20), b36(9_999_999_999)); // the longest numbers the server takes
+    let items: String = (985_001..=1_000_000).map(|i| format!("[{i}] = {{ [\"r\"] = \"{at},{max},{max},lfls,0;\", [\"d\"] = \"{day},{max},{max},{max},{max},lfls,rs;\" }},")).collect();
+    let dist: String = (985_001..=997_000).map(|i| format!("[{i}] = {{ {} }},", (0..8).map(|k| format!("{}, 1000000", 9_999_999_000u64 + k)).collect::<Vec<_>>().join(", "))).collect();
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }}, ["ph"] = {{ ["ah"] = {{ ["PvP-Alliance"] = {{ {items} }} }} }},
+        ["ah"] = {{ ["PvP-Alliance"] = {{ ["at"] = {}, ["full"] = true, ["dist"] = {{ {dist} }} }} }} }}"#, unix_now() - 60);
+    let (t, d, _) = trail_setup(&sv);
+    let api = Api::new(&m.base, Some("tok".into()));
+    for _ in 0..2 { torporsync::prices::post_prices(&api, &d, t.path()) }
+    let log = m.log.lock().unwrap();
+    let rows = |url: &str, key: &str| log.iter().filter(|r| r.1 == url).map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()[key].as_array().unwrap().len()).collect::<Vec<_>>();
+    assert!(log.iter().all(|r| r.3.len() < 900_000), "well under the cap: {:?}", log.iter().map(|r| r.3.len()).collect::<Vec<_>>());
+    assert_eq!((rows("/api/sync/prices", "raw").iter().sum(), rows("/api/sync/prices", "daily").iter().sum()), (15000, 15000), "everything once");
+    assert_eq!(rows("/api/sync/ah-ladder", "items").iter().sum::<usize>(), 12000);
+    let ats: std::collections::HashSet<_> = log.iter().filter(|r| r.1 == "/api/sync/ah-ladder").map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()["at"].as_u64()).collect();
+    assert_eq!(ats.len(), 1, "one scan: the server adds up the parts of one time");
+}
+
+// review 8: the farm loot is one snapshot, so it cannot go in parts: the mobs killed most, as far as they fit
+#[test]
+fn farm_loot_stays_under_the_sites_body_cap() {
+    let m = behind_caddy();
+    let items: String = (1..=100).map(|i| format!("[{}] = 100000,", 9_000_000 + i)).collect();
+    let mobs: String = (1..=3000).map(|i| format!("[\"Some Creature {i}\"] = {{ [\"k\"] = {}, [\"c\"] = 5, [\"i\"] = {{ {items} }} }},", 1000 + i)).collect();
+    let (t, d, _) = trail_setup(&format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["farms"] = true }} }}, ["farmLoot"] = {{ {mobs} }} }}"#));
+    torporsync::farms::post_farms(&Api::new(&m.base, Some("tok".into())), &d, t.path());
+    let log = m.log.lock().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&log[0].3).unwrap();
+    assert!(log[0].3.len() < 900_000, "{} bytes", log[0].3.len());
+    assert_eq!(v["mobs"][0]["k"], 4000, "the most killed first");
+    assert!(v["mobs"].as_array().unwrap().len() > 400, "{} mobs", v["mobs"].as_array().unwrap().len());
+}
+
+// review 8: a body the site refuses as too big is refused every time: it goes out once, the Status screen says so, and a changed one is tried again
+#[test]
+fn a_413_is_given_up_and_said() {
+    let m = mock(|r| if r.0 == "POST" { (413, vec![]) } else { (200, json("{}")) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |kills: u32| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["farms"] = true, ["bankchar"] = true, ["prices"] = true }}, ["ver"] = {{ ["prices"] = 2 }} }},
+        ["farmLoot"] = {{ ["Defias Thug"] = {{ ["k"] = {kills}, ["c"] = 400, ["i"] = {{ [2589] = 7 }} }} }},
+        ["bankshare"] = {{ ["G-PvP"] = {{ ["guild"] = "G", ["me"] = "Ann Stone", ["money"] = 5, ["moneyT"] = 20, ["moneyMine"] = true }} }},
+        ["ph"] = {{ ["ah"] = {{ ["PvP-Alliance"] = {{ {} }} }} }} }}"#, (1..=9000).map(|i| format!("[{i}] = {{ [\"r\"] = \"{},2s,32,5,0;\" }},", b36(now - 60 - i % 2 * 3600))).collect::<String>());
+    let (t, d, f) = trail_setup(&sv(20));
+    let mut bank = Default::default();
+    let mut pass = || {
+        m.log.lock().unwrap().clear();
+        torporsync::farms::post_farms(&api, &d, t.path());
+        torporsync::guildbank::post_guildbank(&api, &d, t.path(), &mut bank);
+        torporsync::prices::post_prices(&api, &d, t.path());
+        m.log.lock().unwrap().iter().map(|r| r.1.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(pass(), ["/api/sync/farms", "/api/sync/guildbank", "/api/sync/prices", "/api/sync/prices"], "a refused part of the prices does not stop the next one");
+    assert_eq!(pass(), Vec::<String>::new(), "the same bodies are not sent again");
+    let said: Vec<String> = torporsync::status::snapshot().3.into_iter().map(|e| e.1).filter(|e| e.contains("HTTP 413") && e.contains("/api/sync/farms")).collect();
+    assert_eq!(said.len(), 1, "one line on the Status screen: {said:?}");
+    fs::write(&f, sv(21)).unwrap();
+    assert_eq!(pass(), ["/api/sync/farms"], "changed: tried again");
 }
 
 // review 14: a setting changed while the guild addon downloads (the zip takes minutes on a slow line) was undone when the download was noted

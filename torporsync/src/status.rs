@@ -33,7 +33,8 @@ pub fn snapshot() -> Snap {
     (s.running, s.up_next, s.down_next, s.errors.iter().cloned().collect())
 }
 
-fn error(msg: &str) {
+/// One line under "Latest errors" on the Status screen
+pub fn error(msg: &str) {
     let mut s = st();
     s.errors.push_back((now(), msg.chars().take(300).collect()));
     while s.errors.len() > 10 {

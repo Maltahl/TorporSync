@@ -2,7 +2,7 @@
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Read, time::Duration};
+use std::{collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, io::Read, sync::Mutex, time::Duration};
 
 pub struct Api {
     pub base: String,
@@ -96,6 +96,13 @@ pub fn retry<T>(delays: &[Duration], mut f: impl FnMut() -> Result<T>) -> Result
     }
 }
 
+/// The site refused the body as too big (HTTP 413): never worth sending again as it is
+pub fn too_big(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("HTTP 413")
+}
+/// The bodies refused with a 413, by hash. Every uploader tries again on its next pass, and the same bytes would only be refused again.
+static TOO_BIG: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
 pub fn backoff() -> Vec<Duration> {
     [2, 5, 15, 60, 300].iter().map(|s| Duration::from_secs(*s)).collect()
 }
@@ -124,10 +131,23 @@ impl Api {
         }
     }
     fn send(&self, r: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
-        let resp = r.send().map_err(|e| anyhow::Error::new(Retryable(format!("network: {}", e.without_url()))))?;
+        let network = |e: reqwest::Error| anyhow::Error::new(Retryable(format!("network: {}", e.without_url())));
+        let r = r.build().map_err(network)?;
+        let (path, body) = (r.url().path(), r.body().and_then(|b| b.as_bytes()).unwrap_or_default());
+        let gave_up = format!("HTTP 413: {path} is too big for the guild site ({} KB), not sent again until it changes", body.len() / 1000);
+        let mut h = DefaultHasher::new();
+        (r.url().as_str(), body).hash(&mut h);
+        let (id, refused) = (h.finish(), || TOO_BIG.lock().unwrap_or_else(|e| e.into_inner()));
+        if refused().contains(&id) { bail!(gave_up) }
+        let resp = self.http.execute(r).map_err(network)?;
         let s = resp.status();
         if s.is_success() {
             return Ok(resp);
+        }
+        if s.as_u16() == 413 {
+            refused().insert(id);
+            crate::status::error(&gave_up);
+            bail!(gave_up)
         }
         let body = resp.text().unwrap_or_default();
         let msg = format!("HTTP {}: {}", s.as_u16(), body.chars().take(200).collect::<String>());

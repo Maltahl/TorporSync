@@ -17,13 +17,16 @@ use std::{collections::HashMap, path::Path};
 
 pub const AHS: [&str; 3] = ["Alliance", "Horde", "Neutral"];
 pub const FILE: &str = "PriceMaster.lua";
-pub const CHUNK: usize = 15000; // rows of each kind a request (the server takes 20000; 15000 of each stays under its 3 MB body cap)
+/// Rows of each kind a request. The site's proxy refuses a body over 1,000,000 bytes; a raw and a daily row are at most 118 bytes together.
+pub const CHUNK: usize = 6000;
 const KEEP_DAYS: i64 = 14; // the server's raw window (whole days) and history window
 const HISTORY_DAYS: i64 = 400;
 const PRICE: i64 = 10_000_000_000;
 const MAX_BYTES: usize = 6 << 20; // a master bigger than this is refused (the server budget is 3.5 MB)
 pub const TIERS: usize = 8; // the server's ladder cap (the addon's DIST_N)
 const LADDER_ITEMS: usize = 20000;
+const LADDER_PART: usize = 5000; // items a request, at most 171 bytes each (the server adds up the parts of one scan time)
+const HIST_LEN: usize = 4096; // one item's days or points: the server thins both to some 100 rows of at most 28 characters
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Book {
@@ -156,7 +159,7 @@ pub fn delta(b: &Book, mark: &Mark, now: i64) -> Delta {
 }
 
 /// Upload the deltas of every consenting book, in chunks; the mark moves after each stored chunk, so a big first upload spreads over the
-/// server's hourly limit instead of starting over. The first failure (429 included) ends the pass. Errors are logged.
+/// server's hourly limit instead of starting over. A 429, 5xx or network error ends the pass. Errors are logged.
 pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "prices") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -199,7 +202,7 @@ pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
             let key = format!("{file}{}|{}|ladder", l.realm, l.ah);
             let sent = dirs.load_state().price_marks.get(&key).map_or(0, |m| m.raw);
             if l.at <= sent || l.at < now - KEEP_DAYS * 86400 || l.items.is_empty() { continue }
-            match api.ladder(&json!({ "realm": l.realm, "ah": l.ah, "at": l.at, "items": l.items })) {
+            match l.items.chunks(LADDER_PART).try_for_each(|part| api.ladder(&json!({ "realm": l.realm, "ah": l.ah, "at": l.at, "items": part })).map(|_| ())) {
                 Ok(_) => {
                     let _ = dirs.update_state(|st| { st.price_marks.insert(key.clone(), Mark { raw: l.at, ..Default::default() }); });
                     dirs.log(&format!("prices: the ladders of {} items of {key} shared with the guild", l.items.len()));
@@ -225,17 +228,19 @@ fn send_book(api: &Api, dirs: &Dirs, key: &str, b: &Book, src: &str, now: i64) -
         let (r, d) = (&raw[part(raw.len())], &daily[part(daily.len())]);
         let mut body = json!({ "realm": b.realm, "ah": b.ah, "raw": r, "daily": d });
         if src != "scan" { body["src"] = json!(src) }
-        if let Err(e) = api.prices(&body) {
+        let sent = api.prices(&body);
+        if let Err(e) = &sent {
             dirs.log(&format!("prices upload ({key}): {e}"));
-            // 429 / 5xx / network: the pass ends (next pass resumes); a refusal of this book (e.g. an alt's other realm type): the next book
-            return e.downcast_ref::<crate::api::Retryable>().is_none();
+            // 429 / 5xx / network: the pass ends (next pass resumes); a refusal of this book (e.g. an alt's other realm type): the next book;
+            // too big for the site: only this part is given up
+            if !crate::api::too_big(e) { return e.downcast_ref::<crate::api::Retryable>().is_none() }
         }
-        // raw: up to just before the next chunk's first point (a scan's points share one `at`; a scan of > CHUNK items would resend
-        // its first chunk until the rest goes up: real scans are < 10 000 items); days: per item
+        // raw: up to just before the next chunk's first point (a scan's points share one `at`: after an error half-way through a scan
+        // of > CHUNK items its first chunks go again, the server keeps one row per item and time); days: per item
         if let Some(last) = r.last() { mark.raw = raw.get((i + 1) * CHUNK).map_or(last[1], |n| n[1] - 1).max(mark.raw) }
         for x in d { let e = mark.days.entry(x[0]).or_insert(0); *e = (*e).max(x[1]) }
         let _ = dirs.update_state(|st| { st.price_marks.insert(key.to_string(), mark.clone()); });
-        dirs.log(&format!("prices: {} raw + {} daily points of {key} shared with the guild", r.len(), d.len()));
+        if sent.is_ok() { dirs.log(&format!("prices: {} raw + {} daily points of {key} shared with the guild", r.len(), d.len())); }
     }
     true
 }

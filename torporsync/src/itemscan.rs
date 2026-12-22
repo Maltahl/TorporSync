@@ -88,7 +88,7 @@ pub fn post_items_paced(api: &Api, dirs: &Dirs, wow: &Path, gap: std::time::Dura
         // every part again after an error (next pass): the server keeps what it has and assembles once all are in
         let send = |(i, p): (usize, &Value)| { if i > 0 { std::thread::sleep(gap) } crate::api::retry(delays, || api.items(p)).err() };
         if let Some(e) = parts.iter().enumerate().find_map(send) {
-            let refused = e.to_string().contains("HTTP 400"); // the server will never take this scan (bad clock, bad data): say it once
+            let refused = e.to_string().contains("HTTP 400") || crate::api::too_big(&e); // the server will never take this scan (bad clock, bad data): say it once
             dirs.log(&format!("items upload: {e}{}", if refused { " (not tried again for this scan)" } else { "" }));
             if refused { let _ = dirs.update_state(|st| { st.items_sent.insert(file.clone(), at); }); }
             continue

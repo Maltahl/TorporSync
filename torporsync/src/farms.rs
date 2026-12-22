@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const MAX_MOBS: usize = 3000; // the server's cap
+const MAX_BYTES: usize = 800_000; // the site's proxy refuses a body over 1,000,000 bytes, and this one is a snapshot: it cannot go in parts
 const MAX_ITEMS: usize = 100;
 
 fn int(v: &lua::Lv, lo: i64, hi: i64) -> Option<i64> {
@@ -51,9 +52,11 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
             out.push(m);
         }
     }
-    // the most killed first, so a cut at MAX_MOBS keeps the best-measured mobs
+    // the most killed first, so a cut at MAX_MOBS or MAX_BYTES keeps the best-measured mobs
     out.sort_by(|a, b| b["k"].as_i64().cmp(&a["k"].as_i64()).then(a["n"].as_str().cmp(&b["n"].as_str())));
     out.truncate(MAX_MOBS);
+    let mut bytes = 0;
+    out.retain(|m| { bytes += m.to_string().len() + 1; bytes <= MAX_BYTES });
     db.then_some((yes, out))
 }
 
