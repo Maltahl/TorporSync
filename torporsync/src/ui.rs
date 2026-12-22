@@ -751,7 +751,7 @@ impl Ui {
             .map(|(label, dir)| {
                 let file = dir.join("SavedVariables").join(up::FILE);
                 let mut consent = serde_json::Map::new();
-                if let Ok(t) = std::fs::read_to_string(&file) {
+                if let Ok(t) = up::read_sv(&file) {
                     for (n, v) in crate::lua::parse_file(&t).unwrap_or_default() {
                         if let (true, Some(crate::lua::Lv::Table(c))) = (n == "TorporSimDB", v.get("comms").and_then(|c| c.get("consent"))) {
                             for (k, x) in c {
@@ -778,7 +778,7 @@ impl Ui {
             let accs = self.accounts();
             for p in up::saved_variable_files(&w) {
                 let label = accs.iter().find(|(_, d)| p.starts_with(d)).map(|(l, _)| l.clone()).unwrap_or_default();
-                if let Ok(t) = std::fs::read_to_string(&p) {
+                if let Ok(t) = up::read_sv(&p) {
                     for key in up::char_keys(&t).into_values() {
                         rows.entry(key).or_insert(label.clone());
                     }

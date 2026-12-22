@@ -155,28 +155,18 @@ pub fn delta(b: &Book, mark: &Mark, now: i64) -> Delta {
     (raw, daily, m)
 }
 
-/// an explicit No to "prices" in this file (Consent.lua writes false when unticked); a missing key (an addon that never asked) is not one
-pub fn said_no(text: &str) -> bool {
-    lua::parse_file(text).ok().is_some_and(|f| f.iter().any(|(n, v)| n == "TorporSimDB"
-        && v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("prices")) == Some(&lua::Lv::Bool(false))))
-}
-
 /// Upload the deltas of every consenting book, in chunks; the mark moves after each stored chunk, so a big first upload spreads over the
 /// server's hourly limit instead of starting over. The first failure (429 included) ends the pass. Errors are logged.
 pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "prices") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    // account files only (WTF/Account/<A>/SavedVariables/TorporSim.lua): the per-character files hold no TorporSimDB
-    let acct = wow.join("WTF").join("Account");
-    let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter().filter(|p| p.ancestors().nth(3) == Some(acct.as_path()))
-        .map(|p| { let t = std::fs::read_to_string(&p).unwrap_or_default(); (p, t) }).collect(); // unreadable now (locked while WoW writes): a fresh possible yes
+    let files = up::account_files(wow);
     // the server's forget is user-wide: while any account here still says yes, a No elsewhere (an alt account) forgets nothing;
     // a file WoW is half-way through writing (unparsed, changed in the last 2 minutes) may be that yes: no forget this pass
-    let fresh = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).is_none_or(|a| a.as_secs() < 120);
-    let any_yes = files.iter().any(|(p, t)| match read(t) { Some(r) => r.0, None => fresh(p) });
+    let any_yes = files.iter().any(|(p, t)| match read(t) { Some(r) => r.0, None => up::fresh(p) });
     for (p, text) in files {
         let Some((yes, books, lads)) = read(&text) else { continue };
-        if !yes && (any_yes || !said_no(&text)) { continue }
+        if !yes && (any_yes || up::consent(&text, "prices") != Some(false)) { continue }
         let file = format!("{}|", p.display());
         // consent withdrawn (or never given): the server forgets this account's prices and ladders once per withdrawal, whether or not
         // this install kept marks (lost state.json, reinstall, moved folder, another install); "forgot|<src>" (the WoW account folder,
@@ -366,10 +356,10 @@ mod tests {
         assert_eq!(read("Other = {}"), None);
         assert_eq!(read(&SV.replace("= true }", "= false }")), Some((false, vec![], vec![])));
         // review round 2: a Yes under the old text (guildmates only, no server) uploads nothing and is no withdrawal either
-        // (not a yes for the user-wide forget either; said_no keeps it from forgetting)
+        // (not a yes for the user-wide forget either; up::consent keeps it from forgetting)
         let old = SV.replace("[\"prices\"] = 2", "[\"prices\"] = 1");
         assert_eq!(read(&old), Some((false, vec![], vec![])));
-        assert!(!said_no(&old) && said_no(&SV.replace("= true }", "= false }")));
+        assert_eq!((up::consent(&old, "prices"), up::consent(&SV.replace("= true }", "= false }"), "prices")), (Some(true), Some(false)));
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub fn send_alerts(dirs: &Dirs, wow: &Path, now: u64) {
     let cfg = dirs.load();
     if cfg.ntfy_topic.is_none() && cfg.discord_webhook.is_none() { return }
     for p in crate::up::saved_variable_files(wow) {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = crate::up::read_sv(&p) else { continue };
         let Some((_on, es)) = read(&text) else { continue };
         let key = p.display().to_string();
         let last = dirs.load_state().phone_sent.get(&key).copied().unwrap_or(0);

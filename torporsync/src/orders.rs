@@ -188,7 +188,7 @@ pub fn ack_ids(v: &Value) -> Vec<String> {
 /// logged, never returned (the items stay for the next upload).
 pub fn post_orders(api: &Api, dirs: &Dirs, wow: &Path, done: &mut HashSet<String>) -> Vec<String> {
     if crate::config::vetoed(&dirs.load(), "orders") { return vec![]; } // UI "Pause on this computer"
-    let texts: Vec<String> = up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    let texts: Vec<String> = up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()).collect();
     let todo: Vec<Value> = outbox(&texts).into_iter().filter(|j| !done.contains(j["oid"].as_str().unwrap_or(""))).collect();
     let mut ids = vec![];
     for batch in todo.chunks(MAX_ITEMS) {

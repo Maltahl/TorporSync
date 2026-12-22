@@ -45,6 +45,36 @@ pub fn saved_variable_files(wow: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The text of a SavedVariables file. Every reader goes through here: the addon cuts texts by bytes, so a file can hold half a UTF-8 letter, and that must
+/// cost the letter (it becomes U+FFFD), not every upload.
+pub fn read_sv(p: &Path) -> std::io::Result<String> {
+    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Every WoW account's TorporSim.lua as (path, text); the per-character files hold no TorporSimDB. A file the game holds right now gets a text that does not parse.
+pub fn account_files(wow: &Path) -> Vec<(PathBuf, String)> {
+    let acct = wow.join("WTF").join("Account");
+    saved_variable_files(wow).into_iter().filter(|p| p.ancestors().nth(3) == Some(acct.as_path())).map(|p| { let t = read_sv(&p).unwrap_or_else(|_| "{".into()); (p, t) }).collect()
+}
+
+/// changed in the last 2 minutes: when it does not parse, the game may be half-way through writing it
+pub fn fresh(p: &Path) -> bool {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).is_none_or(|a| a.as_secs() < 120)
+}
+
+/// The member's answer to a sharing question in this file (Consent.lua): Some(true | false); None = never answered, asked again because its text changed, or
+/// no TorporSimDB in here. None is no withdrawal: nobody was asked on this computer, and another one may share.
+pub fn consent(text: &str, kind: &str) -> Option<bool> {
+    lua::parse_file(text).ok()?.iter().find(|(n, _)| n == "TorporSimDB").and_then(|(_, v)| match v.get("comms")?.get("consent")?.get(kind)? { lua::Lv::Bool(b) => Some(*b), _ => None })
+}
+
+/// May the guild server be told to forget `kind` for the whole account? After an explicit No, while no other WoW account here says Yes and none may: a file the
+/// game is half-way through writing can be that Yes.
+pub fn withdrawn(files: &[(PathBuf, String)], kind: &str) -> bool {
+    let said = |b| files.iter().any(|(_, t)| consent(t, kind) == Some(b));
+    said(false) && !said(true) && !files.iter().any(|(p, t)| fresh(p) && lua::parse_file(t).is_err())
+}
+
 pub fn is_ours(p: &Path) -> bool {
     p.file_name().map(|n| n == FILE).unwrap_or(false) && p.parent().and_then(|d| d.file_name()).map(|n| n == "SavedVariables").unwrap_or(false)
 }
@@ -101,7 +131,7 @@ fn without_personal(j: &str) -> String {
 /// Upload what is new in one SavedVariables file. Returns (characters sent, relay blob ids the site stored: the addon may drop them, see inbox::write_sync).
 /// Characters in `cfg.skip_chars` are not sent; with the "personal" kind paused the personal block is left out of each export.
 pub fn upload_file(api: &Api, dirs: &Dirs, path: &Path, delays: &[Duration]) -> Result<(usize, Vec<String>)> {
-    let text = std::fs::read_to_string(path)?;
+    let text = read_sv(path)?;
     let found = extract(&text)?;
     let keys = char_keys(&text);
     let cfg = dirs.load();
@@ -180,7 +210,7 @@ pub fn activity_merge(mut all: Vec<Activity>) -> Vec<Activity> {
 pub fn post_activity(api: &Api, dirs: &Dirs, wow: &Path, last: &mut Option<u64>) {
     if crate::config::vetoed(&dirs.load(), "activity") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let all = saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()).flat_map(|t| activity_in(&t, now)).collect();
+    let all = saved_variable_files(wow).iter().filter_map(|p| read_sv(p).ok()).flat_map(|t| activity_in(&t, now)).collect();
     let items = activity_merge(all);
     if items.is_empty() {
         return;

@@ -3,13 +3,15 @@
 //! hunter tally) to `POST /api/sync/pvplists` (aggro-guild `server/pvplists.js`) whenever the snapshot changes. Nothing else of the lists
 //! is sent: no sightings (the addon keeps them in memory only), no positions, no rivals or nemesis lists, no entries guildmates posted.
 //! Withdrawing consent (`pvplists == false`) calls `DELETE /api/sync/pvplists` once per withdrawal, guarded across account folders so an
-//! alt account with consent off never wipes a main account with consent on. State rides `lfg_sent` under "pvp|" keys.
-use crate::{api::Api, config::Dirs, farms, lua, up};
+//! alt account with consent off never wipes a main account with consent on. State rides `lfg_sent` ("pvp|all": the hash of what went up).
+use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::path::Path;
 
 const MAX_LIST: usize = 200;
 const MAX_BOUNTIES: usize = 100;
+const SENT: &str = "pvp|all"; // before 0.6.5 one key per file, "pvp|<path>"
+const FORGOT: &str = "pvp-forgot";
 
 fn ok_name(s: &str) -> bool {
     let n = s.chars().count();
@@ -82,50 +84,46 @@ pub fn read(text_: &str) -> Option<(bool, Value)> {
     db.then_some((yes, body))
 }
 
-pub fn said_no(text_: &str) -> bool {
-    lua::parse_file(text_).ok().is_some_and(|f| f.iter().any(|(n, v)| n == "TorporSimDB"
-        && v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("pvplists")) == Some(&lua::Lv::Bool(false))))
+/// The lists of every consenting WoW account as one body: the server keeps one set per computer, so one account's upload would replace the other's.
+/// The newest entries up to the server's caps, and the tally of the character with the most kills.
+fn union(bodies: Vec<Value>) -> Value {
+    let mut out = json!({});
+    for (k, at, max) in [("kos", "t", MAX_LIST), ("black", "t", MAX_LIST), ("bounties", "at", MAX_BOUNTIES)] {
+        let mut l: Vec<Value> = bodies.iter().filter_map(|b| b[k].as_array()).flatten().cloned().collect();
+        l.sort_by_key(|e| std::cmp::Reverse(e[at].as_i64()));
+        l.truncate(max);
+        out[k] = json!(l);
+    }
+    if let Some(h) = bodies.iter().filter_map(|b| b.get("hunt")).max_by_key(|h| h["kills"].as_i64()) { out["hunt"] = h.clone(); }
+    out
 }
 
 /// Up-sync (or forget on withdrawal) across account `TorporSim.lua` files.
 pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "pvplists") { return; } // UI "Pause on this computer"
-    let acct = wow.join("WTF").join("Account");
-    let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter()
-        .filter(|p| p.ancestors().nth(3) == Some(acct.as_path()))
-        .map(|p| { let t = std::fs::read_to_string(&p).unwrap_or_default(); (p, t) })
-        .collect();
-    let any_yes = files.iter().any(|(_, t)| read(t).is_some_and(|r| r.0));
-    for (p, text_) in files {
-        let Some((yes, body)) = read(&text_) else { continue };
-        if !yes && (any_yes || !said_no(&text_)) { continue }
-        let (file, src) = (format!("pvp|{}", p.display()), farms::src_of(&p));
-        let mark = format!("pvp-forgot|{src}");
-        if !yes {
-            if dirs.load_state().lfg_sent.contains_key(&mark) { continue }
-            let done = |m: &str| {
-                dirs.log(m);
-                let _ = dirs.update_state(|st| { st.lfg_sent.remove(&file); st.lfg_sent.insert(mark.clone(), 1); });
-            };
-            match api.pvplists_forget() {
-                Ok(_) => done("pvplists: sharing is off, the guild server removed your PvP list entries"),
-                Err(e) if e.to_string().contains("HTTP 403") => done(&format!("pvplists forget: {e} (not asked again)")),
-                Err(e) => dirs.log(&format!("pvplists forget: {e}")),
-            }
-            continue;
+    let files = up::account_files(wow);
+    let bodies: Vec<Value> = files.iter().filter_map(|(_, t)| read(t)).filter(|r| r.0).map(|r| r.1).collect();
+    let sent = dirs.load_state().lfg_sent;
+    let save = |key: &str, h: u64| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with("pvp-forgot")); st.lfg_sent.insert(key.into(), h); }); };
+    if bodies.is_empty() {
+        if !up::withdrawn(&files, "pvplists") || sent.contains_key(FORGOT) { return }
+        match api.pvplists_forget() {
+            Ok(_) => { save(FORGOT, 1); dirs.log("pvplists: sharing is off, the guild server removed your PvP list entries") }
+            Err(e) if e.to_string().contains("HTTP 403") => { save(FORGOT, 1); dirs.log(&format!("pvplists forget: {e} (not asked again)")) }
+            Err(e) => dirs.log(&format!("pvplists forget: {e}")),
         }
-        if dirs.load_state().lfg_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.lfg_sent.remove(&mark)); }
-        let empty = ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none();
-        let prev = dirs.load_state().lfg_sent.get(&file).copied();
-        let h = up::hash(&body.to_string());
-        if prev == Some(h) || (prev.is_none() && empty) { continue }
-        match api.pvplists_post(&body) {
-            Ok(_) => {
-                let _ = dirs.update_state(|st| { st.lfg_sent.insert(file.clone(), h); });
-                dirs.log("pvplists: your PvP list entries synced with the guild site");
-            }
-            Err(e) => dirs.log(&format!("pvplists upload: {e}")),
-        }
+        return;
+    }
+    if sent.contains_key(FORGOT) { let _ = dirs.update_state(|st| st.lfg_sent.remove(FORGOT)); } // a new Yes: the next No counts again
+    // the set replaces the last one: without this file's entries the server would forget them
+    if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("pvplists: {} cannot be read now, nothing is sent until it can", p.display())) }
+    let body = union(bodies);
+    let h = up::hash(&body.to_string());
+    let empty = ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none();
+    if sent.get(SENT) == Some(&h) || (empty && !sent.keys().any(|k| k.starts_with("pvp|"))) { return } // unchanged, or nothing yet and never sent anything
+    match api.pvplists_post(&body) {
+        Ok(_) => { save(SENT, h); dirs.log("pvplists: your PvP list entries synced with the guild site") }
+        Err(e) => dirs.log(&format!("pvplists upload: {e}")),
     }
 }
 
@@ -162,11 +160,11 @@ mod tests {
     fn uploads_with_consent_only() {
         let off = SV.replace("pvplists = true } }, pvplists", "pvplists = false } }, pvplists");
         let (yes, _) = read(&off).unwrap();
-        assert!(!yes && said_no(&off), "a No is a withdrawal");
+        assert!(!yes && up::consent(&off, "pvplists") == Some(false), "a No is a withdrawal");
         let none = SV.replace("consent = { pvplists = true }", "consent = { }");
         let (yes, b) = read(&none).unwrap();
         assert!(!yes && b == json!({}), "never asked: nothing read, nothing forgotten");
-        assert!(!said_no(&none));
+        assert_eq!(up::consent(&none, "pvplists"), None);
     }
 
     #[test]

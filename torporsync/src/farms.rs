@@ -2,8 +2,8 @@
 //! off by default) has their own loot per mob (`TorporSimDB.farmLoot[mob] = { k = kills, c = copper, i = { [item] = qty }, sk = { k, i } }`,
 //! addon Farms.lua) sent to `POST /api/sync/farms` as `{ src, mobs: [{ n, k, c, i: [[id, qty]], sk?: { k, i } }] }`. The record is a
 //! running total, so each upload is the file's whole snapshot (src = FNV-1a of the WoW account folder name: stable across Rust releases
-//! and a moved WoW folder), sent only when it changed (`state.json farm_sent`: per file the hash of what went up). Consent withdrawn (or never
-//! given): `DELETE /api/sync/farms?src=` once per withdrawal, for that src only (`farm_sent["forgot|<src>"]`).
+//! and a moved WoW folder), sent only when it changed (`state.json farm_sent`: per file the hash of what went up). Consent withdrawn (an
+//! explicit No): `DELETE /api/sync/farms?src=` once per withdrawal, for that src only (`farm_sent["forgot|<src>"]`).
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -100,14 +100,14 @@ pub fn src_of(p: &Path) -> String {
 pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "farms") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = up::read_sv(&p) else { continue };
         let Some((yes, mobs)) = read(&text) else { continue };
         let (file, src) = (p.display().to_string(), src_of(&p));
-        // consent withdrawn (or never given): the server forgets this src once per withdrawal, whether or not this install remembers
+        // consent withdrawn (an explicit No): the server forgets this src once per withdrawal, whether or not this install remembers
         // sharing it (lost state.json, reinstall, moved folder, another install); "forgot|<src>" marks it done, a new Yes clears it
         let mark = format!("forgot|{src}");
         if !yes {
-            if dirs.load_state().farm_sent.contains_key(&mark) { continue }
+            if up::consent(&text, "farms") != Some(false) || dirs.load_state().farm_sent.contains_key(&mark) { continue }
             let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.farm_sent.remove(&file); st.farm_sent.insert(mark.clone(), 1); }); };
             match api.farms_forget(&src) {
                 Ok(_) => done("farms: sharing is off, the guild server forgot them"),

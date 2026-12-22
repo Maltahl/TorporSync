@@ -76,7 +76,7 @@ pub fn events_in(text: &str) -> Vec<(String, i64, Value)> {
 pub fn post_journey(api: &Api, dirs: &Dirs, wow: &Path, st: &mut JourneyState) {
     if crate::config::vetoed(&dirs.load(), "journey") { return; } // UI "Pause on this computer"
     let mut by_char: Vec<(String, Vec<(i64, Value)>)> = vec![];
-    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()) {
         for (c, t, j) in events_in(&t) {
             if st.denied.contains(&c) || st.sent.get(&c).is_some_and(|&n| t <= n) { continue }
             match by_char.iter_mut().find(|x| x.0 == c) {

@@ -3,7 +3,7 @@
 //! (`TorporSimDB.emoteStats[char] = { sent = { code = n }, seen = { code = n } }`, ChatSkin.lua) sent to `POST /api/sync/boards`
 //! (aggro server/boards.js): `{ gold: [{ n, d: [[day, sales, buys, lost]] }], emotes: [{ n, sent, seen }] }`, only the last 90 days, only
 //! numbers (no item, no buyer, no name but the character's own). A snapshot is sent only when it changed (`state.json board_sent`: per file
-//! and kind the hash of what went up); uploading a day again is harmless (the server replaces it). Consent withdrawn (or never given): one
+//! and kind the hash of what went up); uploading a day again is harmless (the server replaces it). Consent withdrawn (an explicit No): one
 //! `DELETE /api/sync/boards?kind=` per withdrawal (`board_sent["forgot|<kind>|<src>"]`).
 use crate::{api::Api, config::Dirs, farms, lua, up};
 use serde_json::{Value, json};
@@ -78,15 +78,15 @@ fn counts(v: Option<&lua::Lv>) -> serde_json::Map<String, Value> {
 fn today() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64 / 86400).unwrap_or(0) }
 
 pub fn post_boards(api: &Api, dirs: &Dirs, wow: &Path) {
-    for p in up::saved_variable_files(wow) {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
-        let Some(r) = read(&text, today()) else { continue };
-        let (file, src) = (p.display().to_string(), farms::src_of(&p));
-        for (kind, yes, rows) in [("gold", r.gold_yes, &r.gold), ("emotes", r.emote_yes, &r.emotes)] {
-            if crate::config::vetoed(&dirs.load(), if kind == "gold" { "goldboard" } else { "emotestats" }) { continue } // UI "Pause on this computer"
+    let files = up::account_files(wow);
+    for (p, text) in &files {
+        let Some(r) = read(text, today()) else { continue };
+        let (file, src) = (p.display().to_string(), farms::src_of(p));
+        for (kind, key, yes, rows) in [("gold", "goldboard", r.gold_yes, &r.gold), ("emotes", "emotestats", r.emote_yes, &r.emotes)] {
+            if crate::config::vetoed(&dirs.load(), key) { continue } // UI "Pause on this computer"
             let (sent_key, mark) = (format!("{kind}|{file}"), format!("forgot|{kind}|{src}"));
             if !yes {
-                if dirs.load_state().board_sent.contains_key(&mark) { continue }
+                if up::consent(text, key) != Some(false) || !up::withdrawn(&files, key) || dirs.load_state().board_sent.contains_key(&mark) { continue }
                 match api.boards_forget(kind) {
                     Ok(_) => { let _ = dirs.update_state(|st| { st.board_sent.remove(&sent_key); st.board_sent.insert(mark.clone(), 1); }); dirs.log(&format!("boards: {kind} sharing is off, the guild server forgot it")) }
                     Err(e) if e.to_string().contains("HTTP 403") => { let _ = dirs.update_state(|st| { st.board_sent.insert(mark.clone(), 1); }); }

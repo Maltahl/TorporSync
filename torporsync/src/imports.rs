@@ -149,7 +149,7 @@ pub fn for_account(dir: &std::path::Path, own: &[Book]) -> Vec<(&'static str, Bo
     }
     let mut out = vec![];
     for (src, name) in SOURCES {
-        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        let Ok(text) = crate::up::read_sv(&dir.join(name)) else { continue };
         for mut b in read(src, &text) {
             if !forever_realm(&b.realm) { continue } // a beta / other server's realm in the same addon's file: never the guild's prices
             let (realm, ah) = (b.realm.clone(), b.ah.clone());

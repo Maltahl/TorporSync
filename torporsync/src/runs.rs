@@ -286,7 +286,7 @@ pub fn tries_in(text: &str) -> Vec<(String, Vec<(i64, Value)>)> {
 /// Upload the raid tries newer than the last uploaded `start` per character (state key "char#r"), <= 100 a request.
 fn post_tries(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) -> bool {
     let mut by_char: HashMap<String, Batch> = HashMap::new();
-    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()) {
         for (c, tries) in tries_in(&t) {
             if st.denied.contains(&c) { continue }
             let after = st.sent.get(&format!("{c}#r")).copied().unwrap_or(0);
@@ -316,7 +316,7 @@ fn post_tries(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) -> bool {
 pub fn post_runs(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
     if crate::config::vetoed(&dirs.load(), "podium") { return; } // UI "Pause on this computer"
     let mut by_char: HashMap<String, (Batch, Batch)> = HashMap::new();
-    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()) {
         for (c, r, t) in runs_in(&t) {
             if st.denied.contains(&c) { continue }
             let (rs, ts) = (st.sent.get(&c).copied().unwrap_or(0), st.sent.get(&format!("{c}#t")).copied().unwrap_or(0));
@@ -407,7 +407,7 @@ fn award_key(c: &str, a: &Value) -> String { format!("{c}#a#{}#{}#{}", a["run"].
 pub fn post_awards(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
     if crate::config::vetoed(&dirs.load(), "podium") { return; } // UI "Pause on this computer"
     let mut by_char: HashMap<String, Vec<Value>> = HashMap::new();
-    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()) {
         for (c, l) in awards_in(&t) {
             if st.denied.contains(&c) { continue }
             let e = by_char.entry(c.clone()).or_default();

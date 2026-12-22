@@ -152,17 +152,6 @@ pub fn lfg_lua(v: &Value) -> Result<String> {
     Ok(s)
 }
 
-/// Explicit `false` on `TorporSimDB.comms.consent.lfg` (a missing key is never treated as a withdrawal).
-pub fn said_no(text: &str) -> bool {
-    lua::parse_file(text).ok().is_some_and(|f| {
-        f.iter().any(|(n, v)| {
-            n == "TorporSimDB"
-                && v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("lfg"))
-                    == Some(&lua::Lv::Bool(false))
-        })
-    })
-}
-
 fn read_live_post(live: &lua::Lv, now: i64) -> Option<Value> {
     let n = live.get("n")?.str().filter(|s| ok_name(s))?;
     let d = live.get("d")?.str().filter(|s| ok_dungeon(s))?;
@@ -227,32 +216,16 @@ pub fn read(text: &str, now: i64) -> Option<(bool, Vec<Value>)> {
 pub fn post_lfg(api: &Api, dirs: &Dirs, wow: &Path) -> bool {
     if crate::config::vetoed(&dirs.load(), "lfg") { return false; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let acct = wow.join("WTF").join("Account");
-    let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow)
-        .into_iter()
-        .filter(|p| p.ancestors().nth(3) == Some(acct.as_path()))
-        .map(|p| {
-            let t = std::fs::read_to_string(&p).unwrap_or_default();
-            (p, t)
-        })
-        .collect();
-
-    let fresh = |p: &Path| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-            .is_none_or(|a| a.as_secs() < 120)
-    };
+    let files = up::account_files(wow);
     let any_yes = files.iter().any(|(p, t)| match read(t, now) {
         Some(r) => r.0,
-        None => fresh(p),
+        None => up::fresh(p),
     });
 
     let mut changed_remote = false;
     for (p, text) in files {
         let Some((yes, posts)) = read(&text, now) else { continue };
-        if !yes && (any_yes || !said_no(&text)) {
+        if !yes && (any_yes || up::consent(&text, "lfg") != Some(false)) {
             continue;
         }
         let (file, src) = (p.display().to_string(), farms::src_of(&p));
@@ -429,15 +402,15 @@ mod tests {
         let expired = sv.replace(&(now - 120).to_string(), &(now - 90_000).to_string());
         assert_eq!(read(&expired, now), Some((true, vec![])));
 
-        // Consent false -> yes == false, said_no == true
+        // Consent false -> yes == false, an explicit No
         let withdrawn = sv.replace("[\"lfg\"] = true", "[\"lfg\"] = false");
         assert_eq!(read(&withdrawn, now), Some((false, vec![])));
-        assert!(said_no(&withdrawn));
+        assert_eq!(up::consent(&withdrawn, "lfg"), Some(false));
 
-        // Missing consent key -> yes == false, said_no == false
+        // Missing consent key -> yes == false, no answer
         let never_asked = sv.replace("[\"lfg\"] = true", "[\"prices\"] = true");
         assert_eq!(read(&never_asked, now), Some((false, vec![])));
-        assert!(!said_no(&never_asked));
+        assert_eq!(up::consent(&never_asked, "lfg"), None);
 
         // Half-written file -> None
         assert_eq!(read("TorporSimDB = { broken", now), None);

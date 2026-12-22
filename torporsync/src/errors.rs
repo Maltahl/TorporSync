@@ -1,6 +1,6 @@
 //! GLD-04: the addon's own Lua errors, for the officers' inbox. The addon (Diagnostics.lua, consent "errors", off by default) stages
 //! them scrubbed in `TorporSimDB.errorUpload = { v = 1, errors = { { msg, stack, ver, count, last } } }` at logout. A file with the
-//! consent is sent to `POST /api/sync/errors` when the errors changed; consent off everywhere: `DELETE /api/sync/errors` once per
+//! consent is sent to `POST /api/sync/errors` when the errors changed; an explicit No and no Yes: `DELETE /api/sync/errors` once per
 //! withdrawal. Only those five fields leave the machine; the server keeps one list per account, so the files are merged.
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
@@ -41,17 +41,15 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 
 pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "errors") { return } // UI "Pause on this computer"
-    let (mut any, mut yes, mut all) = (false, false, vec![]);
-    for p in up::saved_variable_files(wow) {
-        let Some((y, errs)) = std::fs::read_to_string(&p).ok().and_then(|t| read(&t)) else { continue };
-        any = true;
+    let files = up::account_files(wow);
+    let (mut yes, mut all) = (false, vec![]);
+    for (y, errs) in files.iter().filter_map(|(_, t)| read(t)) {
         yes |= y;
         all.extend(errs);
     }
-    if !any { return }
     let done = |key: &str, val: u64| { let _ = dirs.update_state(|st| { st.route_sent.remove(SENT); st.route_sent.remove(FORGOT); st.route_sent.insert(key.into(), val); }); };
     if !yes {
-        if dirs.load_state().route_sent.contains_key(FORGOT) { return }
+        if !up::withdrawn(&files, "errors") || dirs.load_state().route_sent.contains_key(FORGOT) { return }
         match api.errors_forget() {
             Ok(_) => done(FORGOT, 1),
             Err(e) if e.to_string().contains("HTTP 403") => done(FORGOT, 1),

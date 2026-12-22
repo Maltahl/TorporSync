@@ -136,7 +136,7 @@ pub fn post_trail(api: &Api, dirs: &Dirs, wow: &Path, st: &mut TrailState) {
     // WTF/Account folder never flips it back and forth)
     let mut files = vec![];
     for p in up::saved_variable_files(wow) {
-        let Some(file) = std::fs::read_to_string(&p).ok().and_then(|t| lua::parse_file(&t).ok()) else { complete = false; continue };
+        let Some(file) = up::read_sv(&p).ok().and_then(|t| lua::parse_file(&t).ok()) else { complete = false; continue };
         let Some(found) = scan(&file) else { complete = false; continue };
         let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
         files.push((mtime, consented(&file), file, found));

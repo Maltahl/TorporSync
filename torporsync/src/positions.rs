@@ -78,7 +78,7 @@ pub fn collect(texts: &[String], now: i64) -> (Vec<Value>, Value) {
 /// Upload guild positions + map bounds when they differ from the last upload. Errors are logged, never returned.
 pub fn post_positions(api: &Api, dirs: &Dirs, wow: &Path, st: &mut PosState) {
     if crate::config::vetoed(&dirs.load(), "position") { return; } // UI "Pause on this computer"
-    let texts: Vec<String> = up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    let texts: Vec<String> = up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let (items, bounds) = collect(&texts, now);
     if items.is_empty() && bounds.as_object().is_none_or(|b| b.is_empty()) { return }

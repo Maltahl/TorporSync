@@ -30,7 +30,7 @@ pub fn signups_in(text: &str) -> Vec<(String, Value)> {
 pub fn post_signups(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
     if crate::config::vetoed(&dirs.load(), "signups") { return; } // UI "Pause on this computer"
     let mut by_char: HashMap<String, Vec<Value>> = HashMap::new();
-    for t in up::saved_variable_files(wow).iter().filter_map(|p| std::fs::read_to_string(p).ok()) {
+    for t in up::saved_variable_files(wow).iter().filter_map(|p| up::read_sv(p).ok()) {
         for (c, j) in signups_in(&t) {
             let key = j["key"].as_str().unwrap_or_default().to_string();
             if st.denied.contains(&c) || st.sent.get(&key).copied().unwrap_or(0) >= j["at"].as_i64().unwrap_or(0) { continue }

@@ -54,11 +54,6 @@ pub fn read(text: &str, char_name: &str) -> Option<Value> {
     None
 }
 
-/// The account's consent for "pvpladder": `Some(true/false)` as the addon wrote it, `None` when never asked.
-pub fn consent(text: &str) -> Option<bool> {
-    lua::parse_file(text).ok()?.iter().find(|(n, _)| n == "TorporSimDB").and_then(|(_, v)| match v.get("comms")?.get("consent")?.get("pvpladder")? { lua::Lv::Bool(b) => Some(*b), _ => None })
-}
-
 fn account_dir(p: &Path) -> Option<&Path> { p.ancestors().find(|a| a.parent().and_then(|x| x.file_name()).is_some_and(|n| n == "Account")) }
 fn char_of(p: &Path) -> Option<String> {
     // WTF/Account/<acct>/<realm>/<char>/SavedVariables/TorporSim.lua; the account file (…/<acct>/SavedVariables/…) is no character
@@ -69,13 +64,13 @@ fn char_of(p: &Path) -> Option<String> {
 /// Up-sync (or forget on withdrawal) across the WoW account folders.
 pub fn post_duels(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "pvpladder") { return; } // UI "Pause on this computer"
-    let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter().map(|p| { let t = std::fs::read_to_string(&p).unwrap_or_default(); (p, t) }).collect();
-    let verdict = |acct: &Path| files.iter().filter(|(p, _)| account_dir(p) == Some(acct)).filter_map(|(_, t)| consent(t)).next_back();
+    let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter().filter_map(|p| { let t = up::read_sv(&p).ok()?; Some((p, t)) }).collect();
+    let verdict = |acct: &Path| files.iter().filter(|(p, _)| account_dir(p) == Some(acct)).filter_map(|(_, t)| up::consent(t, "pvpladder")).next_back();
     let accts: Vec<&Path> = { let mut a: Vec<&Path> = files.iter().filter_map(|(p, _)| account_dir(p)).collect(); a.sort(); a.dedup(); a };
     let any_yes = accts.iter().any(|a| verdict(a) == Some(true));
     let mark = "duels-forgot".to_string();
     if !any_yes {
-        if accts.iter().any(|a| verdict(a) == Some(false)) && !dirs.load_state().lfg_sent.contains_key(&mark) {
+        if up::withdrawn(&up::account_files(wow), "pvpladder") && !dirs.load_state().lfg_sent.contains_key(&mark) {
             match api.duels_forget() {
                 Ok(_) => { dirs.log("duels: sharing is off, the guild server removed your duel lines"); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }
                 Err(e) if e.to_string().contains("HTTP 403") => { dirs.log(&format!("duels forget: {e} (not asked again)")); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }
@@ -134,9 +129,9 @@ mod tests {
 
     #[test]
     fn consent_is_yes_no_or_never_asked() {
-        assert_eq!(consent("TorporSimDB = { comms = { consent = { pvpladder = true } } }"), Some(true));
-        assert_eq!(consent("TorporSimDB = { comms = { consent = { pvpladder = false } } }"), Some(false));
-        assert_eq!(consent("TorporSimDB = { comms = { consent = { } } }"), None);
+        assert_eq!(up::consent("TorporSimDB = { comms = { consent = { pvpladder = true } } }", "pvpladder"), Some(true));
+        assert_eq!(up::consent("TorporSimDB = { comms = { consent = { pvpladder = false } } }", "pvpladder"), Some(false));
+        assert_eq!(up::consent("TorporSimDB = { comms = { consent = { } } }", "pvpladder"), None);
     }
 
     #[test]

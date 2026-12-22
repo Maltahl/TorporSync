@@ -198,7 +198,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
     let (mut d_done, mut d_forg) = (vec![], vec![]); // what this round changed: merged under the state lock at the end (the shot/answer threads write state.json meanwhile)
     let mut ids = vec![];
     for p in up::saved_variable_files(wow) {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = up::read_sv(&p) else { continue };
         let all = queued(&text);
         for idx in todo(&st, &all) {
             let q = &all[idx];

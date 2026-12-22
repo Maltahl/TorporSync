@@ -111,17 +111,17 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
     db.then_some((yes, out))
 }
 
-/// Send each consenting file's staged runs when they changed; forget on the server when consent was withdrawn (or never given),
+/// Send each consenting file's staged runs when they changed; forget on the server when consent was withdrawn (an explicit No),
 /// once per withdrawal. Errors are logged and tried again on the next pass.
 pub fn post_routes(api: &Api, dirs: &Dirs, wow: &Path) {
     if crate::config::vetoed(&dirs.load(), "routes") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = up::read_sv(&p) else { continue };
         let Some((yes, runs)) = read(&text) else { continue };
         let (file, src) = (p.display().to_string(), farms::src_of(&p));
         let mark = format!("forgot|{src}");
         if !yes {
-            if dirs.load_state().route_sent.contains_key(&mark) { continue }
+            if up::consent(&text, "routes") != Some(false) || dirs.load_state().route_sent.contains_key(&mark) { continue }
             let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.route_sent.remove(&file); st.route_sent.insert(mark.clone(), 1); }); };
             match api.routes_forget(&src) {
                 Ok(_) => done("routes: sharing is off, the guild server forgot them"),

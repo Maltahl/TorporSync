@@ -928,10 +928,15 @@ fn farms_withdrawal_forgets_once_even_without_local_state() {
     torporsync::farms::post_farms(&api, &d, t.path());
     torporsync::farms::post_farms(&api, &d, t.path());
     assert_eq!(deletes(), 3, "a new Yes clears the mark: the next withdrawal forgets again, once");
-    // an addon without the consent key (TorporSim 4.17/4.18) and a 403: one forget, marked, never again
+    // a 403: one forget, marked, never again
     CODE.store(403, Ordering::SeqCst);
-    let (t2, d2, _) = trail_setup(&yes.replace(r#"["comms"] = { ["consent"] = { ["farms"] = true } }, "#, ""));
+    let (t2, d2, f2) = trail_setup(&no);
     for _ in 0..3 { torporsync::farms::post_farms(&api, &d2, t2.path()); }
+    assert_eq!(deletes(), 4);
+    // never answered here is no withdrawal: this src may be another computer's, whose member said Yes
+    fs::write(&f2, yes.replace(r#"["comms"] = { ["consent"] = { ["farms"] = true } }, "#, "")).unwrap();
+    d2.update_state(|st| st.farm_sent.clear()).unwrap();
+    torporsync::farms::post_farms(&api, &d2, t2.path());
     assert_eq!(deletes(), 4);
 }
 
@@ -1278,4 +1283,148 @@ fn ratings_of_two_files_go_up_as_one_set_and_a_no_file_forgets_nothing() {
     let log = m.log.lock().unwrap();
     let v: serde_json::Value = serde_json::from_str(&log[1].3).unwrap();
     assert_eq!(v["ratings"].as_array().unwrap().len(), 2, "both files' shared ratings as one set");
+}
+
+// ---------------------------------------------------------------- 0.6.5
+
+/// One install with several WoW accounts: (folder name, its TorporSim.lua)
+fn accounts(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Dirs) {
+    let t = tempfile::tempdir().unwrap();
+    for (a, sv) in files { put(t.path(), a, sv) }
+    let d = Dirs::under(t.path());
+    (t, d)
+}
+fn put(wow: &std::path::Path, account: &str, sv: &[u8]) {
+    let p = wow.join("WTF/Account").join(account).join("SavedVariables");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("TorporSim.lua"), sv).unwrap();
+}
+const HALF: &[u8] = b"TorporSimDB = { [\"comms\"] = {"; // WoW is half-way through writing the file
+
+// review 6: the addon cuts texts by bytes, so a file can end a note with half a letter; that costs the letter, not every upload
+#[test]
+fn half_a_letter_stops_no_upload() {
+    let m = mock(|_| (200, json("{}")));
+    let sv = |note: &[u8]| [br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["farms"] = true } }, ["chars"] = { ["A-R"] = { ["charJson"] = "{\"name\":\"A\"}" } },
+        ["farmLoot"] = { ["Defias Thug"] = { ["k"] = 20, ["c"] = 400, ["i"] = { [2589] = 7 } } }, ["note"] = ""#.as_slice(), note, b"\" }"].concat();
+    let (t, d) = accounts(&[("A", &sv(b"calm tank, ventede p\xC3"))]);
+    let api = Api::new(&m.base, Some("tok".into()));
+    let f = t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua");
+    assert_eq!(up::upload_file(&api, &d, &f, &[]).unwrap().0, 1);
+    torporsync::farms::post_farms(&api, &d, t.path());
+    assert_eq!(m.log.lock().unwrap().iter().map(|r| r.1.clone()).collect::<Vec<_>>(), ["/api/import", "/api/sync/farms"]);
+}
+
+// ... and no module reads a SavedVariables file any other way (this names our own files, the only ones read as strict UTF-8)
+#[test]
+fn savedvariables_are_read_in_one_place() {
+    let own = ["join(\"config.json\")", "join(\"state.json\")", "join(\"token\")", "join(\"journey.json\")", "join(\"runs.json\")", "join(\"trail.json\")", "join(\"torporsync.log\")", "launch_file(", "TorporSim.toc", "join(\"Sync.lua\")", "(&tp)"];
+    for f in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().map(|f| f.unwrap().path()) {
+        let text = fs::read_to_string(&f).unwrap();
+        for l in text.split("#[cfg(test)]").next().unwrap().lines().filter(|l| l.contains("read_to_string(") && !l.contains("Read::read_to_string") && !l.contains(".read_to_string(")) {
+            assert!(own.iter().any(|o| l.contains(o)), "{}: use up::read_sv for a file of the game: {l}", f.display());
+        }
+    }
+}
+
+type Post = fn(&Api, &Dirs, &std::path::Path);
+/// every consent whose No makes the guild server delete something: (kind, its uploader, the delete covers the member's whole account)
+const FORGETS: [(&str, Post, bool); 11] = [
+    ("prices", |a, d, w| torporsync::prices::post_prices(a, d, w), true),
+    ("lfg", |a, d, w| { torporsync::lfg::post_lfg(a, d, w); }, true),
+    ("ratings", |a, d, w| torporsync::ratings::post_ratings(a, d, w), true),
+    ("errors", |a, d, w| torporsync::errors::post_errors(a, d, w), true),
+    ("goldboard", |a, d, w| torporsync::boards::post_boards(a, d, w), true),
+    ("emotestats", |a, d, w| torporsync::boards::post_boards(a, d, w), true),
+    ("pvplists", |a, d, w| torporsync::pvplists::post_pvplists(a, d, w), true),
+    ("pvpladder", |a, d, w| torporsync::duels::post_duels(a, d, w), true),
+    ("bankchar", |a, d, w| torporsync::guildbank::post_guildbank(a, d, w, &mut Default::default()), true),
+    ("farms", |a, d, w| torporsync::farms::post_farms(a, d, w), false),
+    ("routes", |a, d, w| torporsync::routerec::post_routes(a, d, w), false),
+];
+
+// review 6: shared data is deleted on the server only after an explicit No: never because nobody was asked on this computer (another one may share),
+// never because a file could not be read, never while another WoW account here still says Yes
+#[test]
+fn only_an_explicit_no_makes_the_server_forget() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let sv = |kind: &str, v: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["x"] = true, ["{kind}"] = {v} }}, ["ver"] = {{ ["{kind}"] = 9 }} }} }}"#).into_bytes();
+    let mut wrong = vec![];
+    for (kind, post, whole) in FORGETS {
+        let deletes = |t: &std::path::Path, d: &Dirs| {
+            m.log.lock().unwrap().clear();
+            for _ in 0..2 { post(&api, d, t) }
+            let l = m.log.lock().unwrap();
+            let mut u: Vec<_> = l.iter().filter(|r| r.0 == "DELETE").map(|r| r.1.clone()).collect();
+            let n = u.len();
+            u.sort();
+            u.dedup();
+            if n != u.len() && kind != "bankchar" { u.push("twice".into()) } // (the bank remembers in memory, this test's uploader forgets)
+            u
+        };
+        let mut want = |what: &str, got: Vec<String>, ok: bool| if !ok { wrong.push(format!("{kind}, {what}: {got:?}")) };
+        let (t, d) = accounts(&[("A", b"TorporSimDB = { [\"chars\"] = {} }")]);
+        let got = deletes(t.path(), &d);
+        want("never asked", got.clone(), got.is_empty());
+        let (t, d) = accounts(&[("A", HALF)]);
+        let got = deletes(t.path(), &d);
+        want("half-written", got.clone(), got.is_empty());
+        let (t, d) = accounts(&[("A", HALF), ("B", &sv(kind, "false"))]);
+        let got = deletes(t.path(), &d);
+        want("A half-written, B says No", got.clone(), got.len() == usize::from(!whole));
+        // two minutes later nobody is writing that file any more: the No counts
+        let f = fs::File::options().write(true).open(t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(300)).unwrap();
+        let got = deletes(t.path(), &d);
+        want("A broken for minutes, B says No", got.clone(), got.len() == match kind { "prices" => 2, _ => usize::from(whole) });
+        let (t, d) = accounts(&[("A", &sv(kind, "true")), ("B", &sv(kind, "false"))]);
+        let got = deletes(t.path(), &d);
+        want("A says Yes, B says No", got.clone(), got.len() == usize::from(!whole));
+        let (t, d) = accounts(&[("A", b"TorporSimDB = { }"), ("B", &sv(kind, "false"))]);
+        let got = deletes(t.path(), &d);
+        want("A never asked, B says No", got.clone(), got.len() == if kind == "prices" { 2 } else { 1 });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// review 6: the shared ratings go up as one set that replaces the last one, so a file that cannot be read now may not cost its ratings either
+#[test]
+fn ratings_wait_while_a_file_cannot_be_read() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sv = |who: &str, me: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = true }} }}, ["ratings"] = {{ ["me"] = "{me}", ["main"] = "{me}", ["r"] = {{
+        ["x"] = {{ ["nm"] = "{who}", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now} }} }} }} }}"#).into_bytes();
+    let (t, d) = accounts(&[("A", &sv("Dax Holt", "Ann Stone")), ("B", &sv("Fay Holt", "Bo Vale"))]);
+    let post = || { torporsync::ratings::post_ratings(&api, &d, t.path()); let l = m.log.lock().unwrap(); l.iter().map(|r| format!("{} {}", r.0, r.3.matches("\"n\":").count())).collect::<Vec<_>>() };
+    assert_eq!(post(), ["POST 2"]);
+    put(t.path(), "A", HALF);
+    assert_eq!(post(), ["POST 2"], "neither deleted nor replaced by B's half");
+    put(t.path(), "A", b"TorporSimDB = { }");
+    put(t.path(), "B", HALF);
+    assert_eq!(post(), ["POST 2"], "nobody said No");
+    put(t.path(), "A", &sv("Gus Holt", "Ann Stone"));
+    put(t.path(), "B", &sv("Fay Holt", "Bo Vale"));
+    assert_eq!(post(), ["POST 2", "POST 2"], "both files are whole again");
+}
+
+// review 5, the client's half: the server keeps one set per computer, so two WoW accounts on it must go up together, not one over the other
+#[test]
+fn pvp_lists_of_two_accounts_go_up_as_one_set() {
+    let m = mock(|_| (200, json(r#"{"stored":2}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let sv = |target: &str, by: &str, kills: u32| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["pvplists"] = true }} }}, ["pvplists"] = {{
+        ["kos"] = {{ ["x"] = {{ ["n"] = "{target}", ["t"] = 1796990000, ["by"] = "{by}", ["own"] = true }} }}, ["hunt"] = {{ ["by"] = "{by}", ["kills"] = {kills}, ["seen"] = 9 }} }} }}"#).into_bytes();
+    let (t, d) = accounts(&[("A", &sv("Evil Orc", "Ann Stone", 4)), ("B", &sv("Bad Troll", "Bo Vale", 7))]);
+    for _ in 0..2 { torporsync::pvplists::post_pvplists(&api, &d, t.path()) } // unchanged: no second call
+    let bodies = || m.log.lock().unwrap().iter().map(|r| serde_json::from_str::<serde_json::Value>(&r.3).unwrap()).collect::<Vec<_>>();
+    let l = bodies();
+    assert_eq!(l.len(), 1, "{l:?}");
+    let mut names: Vec<_> = l[0]["kos"].as_array().unwrap().iter().map(|k| k["n"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!((names, &l[0]["hunt"]["kills"]), (vec!["Bad Troll", "Evil Orc"], &serde_json::json!(7)));
+    put(t.path(), "A", HALF);
+    torporsync::pvplists::post_pvplists(&api, &d, t.path());
+    assert_eq!(bodies().len(), 1, "a file that cannot be read now does not cost its entries");
 }

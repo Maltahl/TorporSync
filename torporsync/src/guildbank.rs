@@ -83,24 +83,17 @@ pub type Sent = HashMap<PathBuf, u64>;
 
 pub fn post_guildbank(api: &Api, dirs: &Dirs, wow: &Path, sent: &mut Sent) {
     if crate::config::vetoed(&dirs.load(), "bankchar") { return; } // UI "Pause on this computer"
-    let acct = wow.join("WTF").join("Account");
-    let files: Vec<(PathBuf, Option<bool>, Vec<Value>)> = up::saved_variable_files(wow)
-        .into_iter()
-        .filter(|p| p.ancestors().nth(3) == Some(acct.as_path()))
-        .filter_map(|p| {
-            let (yes, posts) = read(&std::fs::read_to_string(&p).ok()?)?;
-            Some((p, yes, posts))
-        })
-        .collect();
+    let files = up::account_files(wow);
     // a No in one account never wipes what another account on this computer still shares
-    let any_yes = files.iter().any(|f| f.1 == Some(true));
-    for (p, yes, posts) in files {
+    let gone = up::withdrawn(&files, "bankchar");
+    for (p, text) in files {
+        let Some((yes, posts)) = read(&text) else { continue };
         let h = up::hash(&format!("{yes:?}{posts:?}"));
         if sent.get(&p) == Some(&h) {
             continue;
         }
         let done = match yes {
-            Some(false) if !any_yes => api.guildbank_forget().map(|_| ()),
+            Some(false) if gone => api.guildbank_forget().map(|_| ()),
             Some(true) => posts.iter().try_for_each(|b| api.guildbank_post(b).map(|_| ())),
             _ => continue,
         };
