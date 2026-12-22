@@ -1517,6 +1517,32 @@ fn a_413_is_given_up_and_said() {
     assert_eq!(pass(), ["/api/sync/farms"], "changed: tried again");
 }
 
+// review 12: the answer as the server sends it (bnet-ah.js addonFeed: the houses sit under hist.ah; a year of days is far over 96 characters)
+#[test]
+fn the_blizzard_history_reaches_the_addon() {
+    let year = "fg,2o,2p,4;".repeat(300);
+    let v = serde_json::json!({ "v": 1, "at": 9, "realm": "pvp", "ah": {}, "bnet": { "v": 1, "at": 8, "realm": "pvp", "ah": { "Alliance": { "13446": "2s,3c,c,3k,4g" } },
+        "hist": { "ah": { "Alliance": { "days": { "13446": year, "7": "1,1,1,1;".repeat(600) }, "points": { "13446": "3k,2s,3c,2;" } }, "Neutral": { "days": { "13446": "3c,3k,2,3;" }, "points": {} } }, "bytes": 1, "items": 2, "cut": 0 } } });
+    let lua = torporsync::prices::master_lua(&v).unwrap();
+    let p = torporsync::lua::parse_file(&lua).unwrap();
+    let hist = p[0].1.get("bnet").unwrap().get("hist").expect("hist");
+    let part = |ah: &str, k: &str| match hist.get(ah).and_then(|h| h.get(k)) { Some(torporsync::lua::Lv::Table(t)) => t.iter().filter_map(|(_, x)| x.str().map(str::len)).collect::<Vec<_>>(), _ => vec![] };
+    assert_eq!((part("Alliance", "days"), part("Alliance", "points"), part("Neutral", "days")), (vec![year.len()], vec![11], vec![10]), "a string over 4096 characters is dropped");
+}
+
+// review 12: the mount goal ticks are asked for by the full name: with two members called Ann the first name alone names nobody
+#[test]
+fn mount_goals_are_asked_for_by_the_full_name() {
+    let m = mock(|r| match r.1.as_str() {
+        "/api/me" => (200, json(r#"{"role":"member","characters":[{"name":"Ann","surname":"Stone","realm":"pvp"}]}"#)),
+        "/api/mount-goal/pvp/Ann/Stone" => (200, json(r#"{"level":60,"goals":{"mount":{"have":true}}}"#)),
+        "/api/playstyle" => (200, json(r#"{"style":"casual","reason":""}"#)),
+        _ => (404, vec![]),
+    });
+    let s = torporsync::me::fetch(&Api::new(&m.base, Some("tok".into()))).unwrap();
+    assert!(s.contains(r#""owned":["mount"]"#), "{s}");
+}
+
 // review 14: a setting changed while the guild addon downloads (the zip takes minutes on a slow line) was undone when the download was noted
 #[test]
 fn a_setting_changed_during_the_guild_download_stays() {

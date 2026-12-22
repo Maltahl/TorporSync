@@ -331,7 +331,7 @@ impl Api {
         self.send(self.req(reqwest::Method::GET, "/api/me"))?.take(1 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
-    /// One character's mount goal ticks (me.rs) -> `{"level", "money", "goals": {..}}`.
+    /// One character's mount goal ticks (me.rs; `name` = "Ann/Stone" with a surname) -> `{"level", "money", "goals": {..}}`.
     pub fn mount_goal(&self, realm: &str, name: &str) -> Result<Value> {
         let mut out = vec![];
         self.send(self.req(reqwest::Method::GET, &format!("/api/mount-goal/{realm}/{name}")))? .take(1 << 20).read_to_end(&mut out)?;

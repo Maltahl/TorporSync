@@ -1,5 +1,5 @@
 //! The member's own playstyle and mount goal ticks (site: server/playstyle.js + server/mount-goal.js) down to the addon:
-//! GET /api/me (the strongest character first) + /api/mount-goal/<realm>/<name> + /api/playstyle ->
+//! GET /api/me (the strongest character first) + /api/mount-goal/<realm>/<name>/<surname> + /api/playstyle ->
 //! `TorporSim_Guild/Sync.lua` `TorporSimSync.me = "<json>"` (inbox.rs keeps it across rewrites, like the lists).
 //! Pure rules tested in the tests below; the fetch merges the three answers into one object.
 use serde_json::{json, Value};
@@ -42,7 +42,8 @@ pub fn fetch(api: &Api) -> anyhow::Result<String> {
     let c = me["characters"].as_array().and_then(|a| a.first()).ok_or_else(|| anyhow::anyhow!("me: no characters on the account"))?;
     let realm = c["realm"].as_str().ok_or_else(|| anyhow::anyhow!("me: character without a realm"))?;
     let name = c["name"].as_str().ok_or_else(|| anyhow::anyhow!("me: character without a name"))?;
-    let mut v = api.mount_goal(realm, name)?;
+    // the surname when there is one: a first name alone names nobody once two members share it
+    let mut v = api.mount_goal(realm, &c["surname"].as_str().filter(|s| !s.is_empty()).map_or(name.into(), |s| format!("{name}/{s}")))?;
     let ps = api.playstyle()?;
     v["style"] = ps["style"].clone();
     v["reason"] = ps["reason"].clone();
