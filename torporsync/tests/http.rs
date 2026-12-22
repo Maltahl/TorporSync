@@ -1754,6 +1754,52 @@ fn linking_again_revokes_the_old_token() {
 
 // ---------------------------------------------------------------- 0.6.5, review round 2
 
+/// A TorporSim.lua that shares what the guild server keeps per computer (ratings, PvP lists, farm loot, dungeon routes) and its error reports; `n` ratings and list entries
+fn per_computer(n: usize) -> Vec<u8> {
+    let now = unix_now();
+    let of = |row: String| (0..n).map(|i| format!("[{}] = {{ {row} }}, ", i + 1)).collect::<String>();
+    let (rated, kos) = (of(format!(r#"["nm"] = "Dax Holt", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now}"#)), of(format!(r#"["n"] = "Evil Orc", ["t"] = {now}, ["by"] = "Ann Stone", ["own"] = true"#)));
+    format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = true, ["pvplists"] = true, ["farms"] = true, ["routes"] = true, ["errors"] = true }} }},
+      ["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{ {rated} }} }}, ["pvplists"] = {{ ["kos"] = {{ {kos} }} }},
+      ["farmLoot"] = {{ ["Defias Thug"] = {{ ["k"] = 20, ["c"] = 400, ["i"] = {{ [2589] = 7 }} }} }},
+      ["routerec"] = {{ ["upload"] = {{ ["v"] = 1, ["runs"] = {{ {{ ["n"] = "The Deadmines", ["s"] = 1000, ["e"] = 2800 }} }} }} }},
+      ["errorUpload"] = {{ ["v"] = 1, ["errors"] = {{ {{ ["msg"] = "AH.lua:1: nil", ["ver"] = "4.28.4", ["count"] = 1, ["last"] = 9 }} }} }} }}"#).into_bytes()
+}
+
+// I-2: to the guild server a new link is a new computer. What this one sent under the old link is nobody's then, and the member's other computer replaces it: it goes up once
+// more, also after "Unlink". A No that was carried out and the error reports (one list per account) are not repeated
+#[test]
+fn a_new_link_sends_what_the_server_keeps_per_computer_once_more() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|r| match r.1.as_str() {
+        "/api/sync/link/start" => (200, json(r#"{"code":"ABCD-EFGH","poll":"p","expiresIn":30}"#)),
+        "/api/sync/link/poll" => (200, json(r#"{"token":"newtok"}"#)),
+        _ => (200, json("{}")),
+    });
+    let (t, d) = accounts(&[("A", &per_computer(1)), ("B", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["farms"] = false, ["routes"] = false } } }"#)]);
+    let link = || { run::link(&d, &Api::new(&m.base, None), |_| {}, Duration::from_millis(1)).unwrap(); calls(&m); };
+    let pass = || {
+        let api = Api::new(&m.base, d.token_get());
+        for kind in ["ratings", "pvplists", "farms", "routes", "errors"] { FORGETS.iter().find(|f| f.0 == kind).unwrap().1(&api, &d, t.path()) }
+        calls(&m)
+    };
+    let four = ["POST /api/sync/ratings", "POST /api/sync/pvplists", "POST /api/sync/farms", "POST /api/sync/routes"];
+    link();
+    let first = pass();
+    assert_eq!((first.len(), first.iter().filter(|c| c.starts_with("DELETE")).count()), (7, 2), "the five of A and the two No of B: {first:?}");
+    assert!(pass().is_empty());
+    link();
+    assert_eq!(pass(), four, "linked again");
+    d.token_clear();
+    link();
+    assert_eq!(pass(), four, "unlinked first");
+    assert!(pass().is_empty(), "once");
+    // taken back in the game before the new link: the empty set goes up as well, or the server would keep the entries
+    put(t.path(), "A", &per_computer(0));
+    link();
+    assert_eq!(pass(), four, "the lists are empty now");
+}
+
 // I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
 // says which one. And a book the site refuses for its realm went up again in full at every /reload
 #[test]

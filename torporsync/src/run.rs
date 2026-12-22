@@ -404,11 +404,17 @@ pub fn answer_loop(api: &Api, dirs: &Dirs, wow: &Path, wait: u64) {
 }
 
 /// Save the token of a new link and revoke the one this computer had: a token left alive would count as another computer for 30 days, and what it sent
-/// (ratings, PvP lists) would stay beside what this one sends.
+/// (ratings, PvP lists) would stay beside what this one sends. To the server a new link is a new computer: what it keeps per computer (ratings, PvP lists, farm loot,
+/// dungeon routes) is nobody's now and the next upload of the member's other computer replaces it, so it goes up once more. The marks become 0, no hash of anything, and
+/// stay marks: a list that is empty by now goes up as well. Those of a carried out No and of the error reports (one list per account) are left alone.
 pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
     let old = dirs.token_get().filter(|o| o != token);
     dirs.token_set(token)?;
     if let Some(e) = old.and_then(|o| Api::new(base, Some(o)).unlink().err()) { dirs.log(&format!("the old link could not be revoked: {e}")) }
+    let _ = dirs.update_state(|st| {
+        let sets = st.rating_sent.iter_mut().chain(&mut st.farm_sent).chain(&mut st.route_sent).filter(|(k, _)| !k.starts_with("forgot|") && !k.starts_with("errors|"));
+        for (_, h) in sets.chain(st.lfg_sent.iter_mut().filter(|(k, _)| k.starts_with("pvp|"))) { *h = 0 }
+    });
     dirs.log("linked");
     Ok(())
 }
