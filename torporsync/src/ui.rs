@@ -239,6 +239,8 @@ struct Session {
 struct LinkState {
     poll: String,
     expires: u64,
+    code: String, // the site shows the same one: the member compares them
+    url: String,
 }
 
 /// Things the server does to the outside world, replaceable in tests.
@@ -549,9 +551,9 @@ impl Ui {
                 let api = self.site_api();
                 let s = api.link_start(&host).map_err(|e| Resp::err(502, &format!("Could not reach the site: {e}")))?;
                 let url = format!("{}/#/me?link={}", api.base, s.code);
-                *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkState { poll: s.poll, expires: self.now() + s.expires_in });
+                *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkState { poll: s.poll, expires: self.now() + s.expires_in, code: s.code.clone(), url: url.clone() });
                 (self.hooks.open_url)(&url);
-                Resp::ok(json!({ "url": url }))
+                Resp::ok(json!({ "url": url, "code": s.code }))
             }
             ("GET", "/api/link/poll") => Resp::ok(self.link_poll()),
             ("POST", "/api/unlink") => {
@@ -713,7 +715,7 @@ impl Ui {
             return json!({ "state": "expired", "msg": "The link code expired. Press the button again." });
         }
         match self.site_api().link_poll(&s.poll) {
-            Ok(None) => json!({ "state": "waiting", "msg": "" }),
+            Ok(None) => json!({ "state": "waiting", "msg": "", "code": s.code, "url": s.url }),
             Ok(Some(tok)) => {
                 *l = None;
                 drop(l);

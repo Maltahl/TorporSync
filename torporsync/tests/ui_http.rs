@@ -396,8 +396,9 @@ fn link_flow_saves_the_token_and_starts_syncing() {
     c.wow = Some(good);
     t.dirs.save(&c).unwrap();
     let st = t.post(&s, "/api/link/start", serde_json::json!({})).json();
-    assert_eq!(st["url"], format!("{base}/#/me?link=AB-CD"));
-    assert_eq!(t.get(&s, "/api/link/poll").json()["state"], "waiting");
+    assert_eq!((&st["url"], &st["code"]), (&serde_json::json!(format!("{base}/#/me?link=AB-CD")), &serde_json::json!("AB-CD")), "the site asks to compare the code");
+    let w = t.get(&s, "/api/link/poll").json();
+    assert_eq!((&w["state"], &w["code"], &w["url"]), (&serde_json::json!("waiting"), &st["code"], &st["url"]), "a page opened again goes on waiting with the same code");
     assert_eq!(t.get(&s, "/api/link/poll").json()["state"], "linked");
     assert_eq!(t.dirs.token_get().as_deref(), Some("tsy_newtoken"));
     assert_eq!(t.started.lock().unwrap().len(), 1);
