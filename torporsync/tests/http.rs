@@ -1841,6 +1841,45 @@ fn prices_name_the_accounts_home_realm_and_a_refused_book_waits_for_a_new_scan()
     assert_eq!(pass(&d, t.path()), [row("ah-ladder", "6946", 0, 0), row("prices", "6946", 1, 0)]);
 }
 
+// N-3: the ratings, PvP lists and error reports of all WoW accounts here are one set on the server, and a paused kind sends no new one that leaves an account out: its No has to
+// delete. A pause alone sends nothing, also beside an account that never shared
+#[test]
+fn a_no_beside_a_yes_counts_while_the_kind_is_paused() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |kind: &str, v: &str, who: &str| {
+        let data = match kind {
+            "ratings" => format!(r#"["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{ {{ ["nm"] = "{who}", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now} }} }} }}"#),
+            "pvplists" => format!(r#"["pvplists"] = {{ ["kos"] = {{ {{ ["n"] = "{who}", ["t"] = {now}, ["by"] = "Ann Stone", ["own"] = true }} }} }}"#),
+            _ => format!(r#"["errorUpload"] = {{ ["v"] = 1, ["errors"] = {{ {{ ["msg"] = "{who}", ["ver"] = "4.28.4", ["count"] = 1, ["last"] = {now} }} }} }}"#),
+        };
+        format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["{kind}"] = {v} }} }}, {data} }}"#).into_bytes()
+    };
+    let mut wrong = vec![];
+    for kind in ["ratings", "pvplists", "errors"] {
+        let post = FORGETS.iter().find(|f| f.0 == kind).unwrap().1;
+        let mut want = |what: &str, got: Vec<String>, want: &[&str]| if got != want.iter().map(|w| format!("{w} /api/sync/{kind}")).collect::<Vec<_>>() { wrong.push(format!("{kind}, {what}: {got:?}")) };
+        let pause = |d: &Dirs, on: bool| { d.update_config(|c| c.upload_veto = if on { vec![kind.into()] } else { vec![] }).unwrap(); };
+        let (t, d) = accounts(&[("A", &sv(kind, "true", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        let pass = |d: &Dirs, wow: &std::path::Path| { for _ in 0..3 { post(&api, d, wow) } calls(&m) };
+        want("both say Yes", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("paused", pass(&d, t.path()), &[]);
+        put(t.path(), "A", &sv(kind, "false", "Dax Holt"));
+        want("paused, A says No", pass(&d, t.path()), &["DELETE"]);
+        pause(&d, false);
+        want("B's again after the pause", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("paused again, A's No is done", pass(&d, t.path()), &[]);
+        let (t, d) = accounts(&[("A", &sv(kind, "false", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        want("A never shared", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("A never shared, paused", pass(&d, t.path()), &[]);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 // N-4: the site answers {"error": "<code>", "message": "<sentence>"} (server/app.js); the player read all of it as JSON. A page of the proxy in front of it is no sentence either
 #[test]
 fn a_refusal_reads_as_the_sites_sentence() {

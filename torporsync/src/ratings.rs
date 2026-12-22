@@ -77,17 +77,19 @@ fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UN
 /// each other's), when it changed; forget on the server once after an explicit No (up::withdrawn). Errors are logged, tried again next pass.
 pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     let files = up::account_files(wow);
-    let (mut any_yes, mut me, mut main, mut all) = (false, String::new(), String::new(), Vec::<Value>::new());
-    for (yes, m, mn, list) in files.iter().filter_map(|(_, t)| read(t, now_secs())) {
+    let (mut any_yes, mut me, mut main, mut all, mut parts) = (false, String::new(), String::new(), Vec::<Value>::new(), vec![]);
+    for (p, (yes, m, mn, list)) in files.iter().filter_map(|(p, t)| Some((p, read(t, now_secs())?))) {
         if !yes { continue }
         any_yes = true;
         if me.is_empty() { (me, main) = (m, mn) }
+        if !list.is_empty() { parts.push((p.display().to_string(), 1)) }
         all.extend(list);
     }
     let mark = "forgot|all".to_string();
     let sent = dirs.load_state().rating_sent;
-    // an account says No after its ratings went up, and the one that says Yes has no rating character yet: no new set will replace them
-    let left = any_yes && me.is_empty() && sent.contains_key("all") && files.iter().any(|(_, t)| up::consent(t, "ratings") == Some(false));
+    let paused = crate::config::vetoed(&dirs.load(), "ratings"); // UI "Pause on this computer": nothing goes up, a No still counts
+    // an account says No after its ratings went up, and no new set will replace them: the one that says Yes has no rating character yet, or the kind is paused
+    let left = any_yes && (me.is_empty() && sent.contains_key("all") && files.iter().any(|(_, t)| up::consent(t, "ratings") == Some(false)) || paused && up::left_in_set(&files, "ratings", &sent, ""));
     if !any_yes || left {
         if !left && (sent.contains_key(&mark) || !up::withdrawn(&files, "ratings")) { return }
         let done = |m: &str| { dirs.log(m); let _ = dirs.update_state(|st| { st.rating_sent.retain(|_, _| false); st.rating_sent.insert(mark.clone(), 1); }); };
@@ -98,7 +100,7 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
         }
         return;
     }
-    if crate::config::vetoed(&dirs.load(), "ratings") { return } // UI "Pause on this computer"
+    if paused { return }
     if sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.rating_sent.remove(&mark)); }
     if me.is_empty() { return } // no rating character named yet: nothing to attribute the set to
     // one rating per (player, realm): the newest edit wins across files
@@ -115,7 +117,7 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("ratings: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.ratings(&body) {
         Ok(_) => {
-            let _ = dirs.update_state(|st| { st.rating_sent.insert("all".into(), h); });
+            let _ = dirs.update_state(|st| st.rating_sent = parts.into_iter().chain([("all".into(), h)]).collect());
             dirs.log(&format!("ratings: {} shared with the guild", all.len()));
         }
         Err(e) => dirs.log(&format!("ratings upload: {e}")),

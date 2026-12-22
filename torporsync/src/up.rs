@@ -83,6 +83,12 @@ pub fn leaves(files: &[(PathBuf, String)], text: &str, kind: &str, sent: bool) -
     consent(text, kind) == Some(false) && (sent || withdrawn(files, kind))
 }
 
+/// Ratings, PvP lists and error reports go up as ONE set for all WoW accounts here, and the next set leaves out an account that says No by then. Does one say No whose part is in the
+/// set that went up (`sent` has its file's mark, "<prefix><path>")? While no next set goes up (the kind is paused here) the server has to forget.
+pub fn left_in_set(files: &[(PathBuf, String)], kind: &str, sent: &HashMap<String, u64>, prefix: &str) -> bool {
+    files.iter().any(|(p, t)| sent.contains_key(&format!("{prefix}{}", p.display())) && consent(t, kind) == Some(false))
+}
+
 /// "Ann Smith-Jones-PvP" -> "Ann Smith-Jones": the character's name in an addon key "<First Surname>-<realm>" (Export.lua CharKey). A surname may hold a "-".
 /// The realm is a ruleset ("PvP", "RP-PvP"), "?", or the surname once more on a client that names no realm.
 pub fn name_of_key(k: &str) -> &str {

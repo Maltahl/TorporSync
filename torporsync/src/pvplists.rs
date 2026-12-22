@@ -10,7 +10,7 @@ use std::path::Path;
 
 const MAX_LIST: usize = 200;
 const MAX_BOUNTIES: usize = 100;
-const SENT: &str = "pvp|all"; // before 0.6.5 one key per file, "pvp|<path>"
+const SENT: &str = "pvp|all"; // beside it "pvp|<path>" for every file with entries in the set (up to 0.6.4 only those, with the hash of what went up)
 const FORGOT: &str = "pvp-forgot";
 
 fn ok_name(s: &str) -> bool {
@@ -97,32 +97,40 @@ fn union(bodies: Vec<Value>) -> Value {
     out
 }
 
+fn nothing(body: &Value) -> bool { ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none() }
+
 /// Up-sync (or forget on withdrawal) across account `TorporSim.lua` files.
 pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
     let files = up::account_files(wow);
-    let bodies: Vec<Value> = files.iter().filter_map(|(_, t)| read(t)).filter(|r| r.0).map(|r| r.1).collect();
+    let (mut parts, mut bodies) = (vec![], vec![]);
+    for (p, (yes, body)) in files.iter().filter_map(|(p, t)| Some((p, read(t)?))) {
+        if !yes { continue }
+        if !nothing(&body) { parts.push((format!("pvp|{}", p.display()), 1)) }
+        bodies.push(body);
+    }
     let sent = dirs.load_state().lfg_sent;
     let forgot = sent.keys().any(|k| k.starts_with(FORGOT)); // up to 0.6.4 "pvp-forgot|<account>"
-    let save = |key: &str, h: u64| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with(FORGOT)); st.lfg_sent.insert(key.into(), h); }); };
-    if bodies.is_empty() {
-        if forgot || !up::withdrawn(&files, "pvplists") { return }
+    let save = |key: &str, h: u64, parts: Vec<(String, u64)>| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with(FORGOT)); st.lfg_sent.extend(parts); st.lfg_sent.insert(key.into(), h); }); };
+    let paused = crate::config::vetoed(&dirs.load(), "pvplists"); // UI "Pause on this computer": nothing goes up, a No still counts
+    let left = paused && up::left_in_set(&files, "pvplists", &sent, "pvp|"); // an account says No after its entries went up, and no new set will replace them
+    if bodies.is_empty() || left {
+        if !left && (forgot || !up::withdrawn(&files, "pvplists")) { return }
         match api.pvplists_forget() {
-            Ok(_) => { save(FORGOT, 1); dirs.log("pvplists: sharing is off, the guild server removed your PvP list entries") }
-            Err(e) if e.to_string().contains("HTTP 403") => { save(FORGOT, 1); dirs.log(&format!("pvplists forget: {e} (not asked again)")) }
+            Ok(_) => { save(FORGOT, 1, vec![]); dirs.log("pvplists: sharing is off, the guild server removed your PvP list entries") }
+            Err(e) if e.to_string().contains("HTTP 403") => { save(FORGOT, 1, vec![]); dirs.log(&format!("pvplists forget: {e} (not asked again)")) }
             Err(e) => dirs.log(&format!("pvplists forget: {e}")),
         }
         return;
     }
-    if crate::config::vetoed(&dirs.load(), "pvplists") { return } // UI "Pause on this computer"
+    if paused { return }
     if forgot { let _ = dirs.update_state(|st| st.lfg_sent.retain(|k, _| !k.starts_with(FORGOT))); } // a new Yes: the next No counts again
     let body = union(bodies);
     let h = up::hash(&body.to_string());
-    let empty = ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none();
-    if sent.get(SENT) == Some(&h) || (empty && !sent.keys().any(|k| k.starts_with("pvp|"))) { return } // unchanged, or nothing yet and never sent anything
+    if sent.get(SENT) == Some(&h) || (nothing(&body) && !sent.keys().any(|k| k.starts_with("pvp|"))) { return } // unchanged, or nothing yet and never sent anything
     // the set replaces the last one: without this file's entries the server would forget them
     if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("pvplists: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.pvplists_post(&body) {
-        Ok(_) => { save(SENT, h); dirs.log("pvplists: your PvP list entries synced with the guild site") }
+        Ok(_) => { save(SENT, h, parts); dirs.log("pvplists: your PvP list entries synced with the guild site") }
         Err(e) => dirs.log(&format!("pvplists upload: {e}")),
     }
 }
