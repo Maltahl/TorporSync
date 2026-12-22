@@ -56,9 +56,10 @@ pub fn read(text: &str, char_name: &str) -> Option<Value> {
 
 fn account_dir(p: &Path) -> Option<&Path> { p.ancestors().find(|a| a.parent().and_then(|x| x.file_name()).is_some_and(|n| n == "Account")) }
 fn char_of(p: &Path) -> Option<String> {
-    // WTF/Account/<acct>/<realm>/<char>/SavedVariables/TorporSim.lua; the account file (…/<acct>/SavedVariables/…) is no character
+    // WTF/Account/<acct>/<realm>/<char>/SavedVariables/TorporSim.lua; the account file (…/<acct>/SavedVariables/…) is no character. Forever names the
+    // folder "First-Surname"; the duel log and the guild server say "First Surname" (a first name has no "-", a surname may)
     let d = p.parent()?.parent()?;
-    (d.parent()?.parent()? == account_dir(p)?).then(|| d.file_name()?.to_str().map(String::from))?
+    (d.parent()?.parent()? == account_dir(p)?).then(|| d.file_name()?.to_str().map(|n| n.replacen('-', " ", 1)))?
 }
 
 /// Up-sync (or forget on withdrawal) across the WoW account folders.
@@ -138,6 +139,10 @@ mod tests {
     fn character_name_comes_from_the_folder() {
         let p = Path::new("/w/WTF/Account/ACCT/EU PvP/Ann/SavedVariables/TorporSim.lua");
         assert_eq!(char_of(p).as_deref(), Some("Ann"));
+        let p = Path::new("/w/WTF/Account/ACCT/93/Ann-Smith-Jones/SavedVariables/TorporSim.lua");
+        assert_eq!(char_of(p).as_deref(), Some("Ann Smith-Jones"), "as the duel log writes the name");
+        let log = r#"TorporSimCharDB = { pvpLadder = { log = { { t = 1796990000, w = "Ann Smith-Jones", l = "Bob Vale", lw = 60, ll = 59 } }, starts = { } } }"#;
+        assert_eq!(read(log, &char_of(p).unwrap()).unwrap()["duels"].as_array().unwrap().len(), 1, "her own duel goes up");
         assert_eq!(char_of(Path::new("/w/WTF/Account/ACCT/SavedVariables/TorporSim.lua")), None, "the account file is no character");
     }
 }

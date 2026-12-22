@@ -9,3 +9,4 @@
 - **Blizzard's price history:** the history since launch reaches the addon's price charts. It was always left out.
 - **Play style and mount goals:** they reach the addon (with guild server 4.28.4), also when another member has the same first name.
 - **Settings stay as you set them:** a pause or another setting you changed while the guild addon was downloading was undone when the download finished.
+- **Duel ladder:** your guild duels reach the site (with guild server 4.28.4). No upload ever matched, because Forever writes a character's folder as "First-Surname" and the duel log as "First Surname".
