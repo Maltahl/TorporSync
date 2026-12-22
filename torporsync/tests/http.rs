@@ -1872,6 +1872,14 @@ fn a_no_beside_a_yes_counts_while_the_kind_is_paused() {
         want("B's again after the pause", pass(&d, t.path()), &["POST"]);
         pause(&d, true);
         want("paused again, A's No is done", pass(&d, t.path()), &[]);
+        // the set went up before 0.6.5, which is the first to note whose it is (or from another folder: the game moved): the next pass notes it, nothing new or not
+        let (t, d) = accounts(&[("A", &sv(kind, "true", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        pass(&d, t.path());
+        d.update_state(|st| for m in [&mut st.rating_sent, &mut st.lfg_sent, &mut st.route_sent] { m.retain(|k, _| k.ends_with("all")) }).unwrap();
+        want("updated, nothing new", pass(&d, t.path()), &[]);
+        pause(&d, true);
+        put(t.path(), "A", &sv(kind, "false", "Dax Holt"));
+        want("updated, paused, A says No", pass(&d, t.path()), &["DELETE"]);
         let (t, d) = accounts(&[("A", &sv(kind, "false", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
         want("A never shared", pass(&d, t.path()), &["POST"]);
         pause(&d, true);

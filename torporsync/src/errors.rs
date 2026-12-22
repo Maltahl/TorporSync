@@ -1,7 +1,8 @@
 //! GLD-04: the addon's own Lua errors, for the officers' inbox. The addon (Diagnostics.lua, consent "errors", off by default) stages
 //! them scrubbed in `TorporSimDB.errorUpload = { v = 1, errors = { { msg, stack, ver, count, last } } }` at logout. A file with the
-//! consent is sent to `POST /api/sync/errors` when the errors changed; an explicit No and no Yes: `DELETE /api/sync/errors` once per
-//! withdrawal. Only those five fields leave the machine; the server keeps one list per account, so the files are merged.
+//! consent is sent to `POST /api/sync/errors` when the errors changed; an explicit No that no new list follows, because nobody says Yes or
+//! the kind is paused here: `DELETE /api/sync/errors` once per withdrawal. Only those five fields leave the machine; the server keeps one
+//! list per account, so the files are merged.
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -67,7 +68,7 @@ pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
     if all.is_empty() { return } // nothing staged: what the server has stays until its TTL
     let body = json!({ "consent": true, "v": 1, "errors": all });
     let h = up::hash(&body.to_string());
-    if dirs.load_state().route_sent.get(SENT) == Some(&h) { return }
+    if sent.get(SENT) == Some(&h) { return if up::unmarked(&parts, &sent) { done(SENT, h, parts) } }
     match api.errors(&body) {
         Ok(_) => done(SENT, h, parts),
         Err(e) => dirs.log(&format!("error reports: {e}")),

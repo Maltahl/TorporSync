@@ -2,8 +2,9 @@
 //! reads `TorporSimDB.pvplists` (written by `addon/TorporSim/PvpLists.lua`) and posts the member's OWN entries (`own = true`, plus the
 //! hunter tally) to `POST /api/sync/pvplists` (aggro-guild `server/pvplists.js`) whenever the snapshot changes. Nothing else of the lists
 //! is sent: no sightings (the addon keeps them in memory only), no positions, no rivals or nemesis lists, no entries guildmates posted.
-//! Withdrawing consent (`pvplists == false`) calls `DELETE /api/sync/pvplists` once per withdrawal, guarded across account folders so an
-//! alt account with consent off never wipes a main account with consent on. State rides `lfg_sent` ("pvp|all": the hash of what went up).
+//! Withdrawing consent (`pvplists == false`) calls `DELETE /api/sync/pvplists` once per withdrawal, guarded across account folders: while a
+//! main account says yes, its next set leaves the alt's entries out instead (paused on this computer there is none, so the delete comes and
+//! the main's go up again after the pause). State rides `lfg_sent` ("pvp|all": the hash of what went up).
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -126,7 +127,8 @@ pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
     if forgot { let _ = dirs.update_state(|st| st.lfg_sent.retain(|k, _| !k.starts_with(FORGOT))); } // a new Yes: the next No counts again
     let body = union(bodies);
     let h = up::hash(&body.to_string());
-    if sent.get(SENT) == Some(&h) || (nothing(&body) && !sent.keys().any(|k| k.starts_with("pvp|"))) { return } // unchanged, or nothing yet and never sent anything
+    if sent.get(SENT) == Some(&h) { return if up::unmarked(&parts, &sent) { save(SENT, h, parts) } } // unchanged
+    if nothing(&body) && !sent.keys().any(|k| k.starts_with("pvp|")) { return } // nothing yet and never sent anything
     // the set replaces the last one: without this file's entries the server would forget them
     if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("pvplists: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.pvplists_post(&body) {

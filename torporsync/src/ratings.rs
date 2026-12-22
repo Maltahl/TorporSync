@@ -1,7 +1,7 @@
 //! SOC-09: same-faction player ratings. The addon (Rating.lua, consent "ratings", off by default) keeps `TorporSimDB.ratings = { me, main, r = { [key] = {
 //! nm, rg, f, u, tg, note, s, sn, w, e, at } } }`. Up: only the ratings with `s = true` (the member chose to share), a note only when `sn = true` too, only with
-//! the consent, to `POST /api/sync/ratings` when the set changed (`state.json rating_sent["all"]`: the hash of the union of all consenting files; an explicit No and
-//! no Yes: `DELETE /api/sync/ratings` once per withdrawal). Every field is re-checked here (bounds, tag pairing, no control characters). Down: `GET /api/ratings/aggregate` (totals only, no rater names,
+//! the consent, to `POST /api/sync/ratings` when the set changed (`state.json rating_sent["all"]`: the hash of the union of all consenting files; an explicit No that
+//! no new set follows, because nobody says Yes or the kind is paused here: `DELETE /api/sync/ratings` once per withdrawal). Every field is re-checked here (bounds, tag pairing, no control characters). Down: `GET /api/ratings/aggregate` (totals only, no rater names,
 //! 2+ raters) -> `AddOns/TorporSim_Guild/Ratings.lua` (`TorporSimRatings = { at, agg = { ["pvp/dax holt"] = { up, down, raters, score, tags = { [1] = 3 } } } }`)
 //! when some file has the consent; without it the file goes. The JSON becomes Lua source, so keys and numbers are whitelisted.
 use crate::{api::Api, config::Dirs, fsx, inbox::lua_str, lua, up};
@@ -111,13 +111,14 @@ pub fn post_ratings(api: &Api, dirs: &Dirs, wow: &Path) {
     let body = json!({ "consent": true, "v": 1, "char": me, "main": main, "ratings": all });
     let h = up::hash(&body.to_string());
     let state = dirs.load_state();
-    if state.rating_sent.get("all") == Some(&h) { return }
+    let note = |parts: Vec<(String, u64)>| { let _ = dirs.update_state(|st| st.rating_sent = parts.into_iter().chain([("all".into(), h)]).collect()); };
+    if state.rating_sent.get("all") == Some(&h) { return if up::unmarked(&parts, &state.rating_sent) { note(parts) } }
     if all.is_empty() && !state.rating_sent.contains_key("all") { return } // never shared anything: nothing to replace
     // the set replaces the last one: without this file's ratings the server would forget them
     if let Some((p, _)) = files.iter().find(|(_, t)| lua::parse_file(t).is_err()) { return dirs.log(&format!("ratings: {} cannot be read now, nothing is sent until it can", p.display())) }
     match api.ratings(&body) {
         Ok(_) => {
-            let _ = dirs.update_state(|st| st.rating_sent = parts.into_iter().chain([("all".into(), h)]).collect());
+            note(parts);
             dirs.log(&format!("ratings: {} shared with the guild", all.len()));
         }
         Err(e) => dirs.log(&format!("ratings upload: {e}")),
