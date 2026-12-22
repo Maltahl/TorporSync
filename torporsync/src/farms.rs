@@ -76,7 +76,7 @@ pub fn read_runs(text: &str) -> Vec<Value> {
         let Some(lua::Lv::Table(runs)) = v.get("farmRuns") else { continue };
         for (_, r) in runs {
             let (Some(at), Some(secs), Some(value), Some(kills)) = (r.get("at").and_then(|v| int(v, 1, 4_102_444_800)), r.get("secs").and_then(|v| int(v, 120, 86_400)),
-                r.get("value").and_then(|v| int(v, 0, NEEDS_GOLD)), r.get("kills").and_then(|v| int(v, 0, 100_000))) else { continue };
+                r.get("value").and_then(|v| int(&lua::Lv::Num(v.num()?.round()), 0, NEEDS_GOLD)), r.get("kills").and_then(|v| int(v, 0, 100_000))) else { continue };
             let Some(zone) = r.get("zone").and_then(|z| z.str()).filter(|z| (2..=64).contains(&z.chars().count())) else { continue };
             let mut m = json!({ "at": at, "secs": secs, "value": value, "kills": kills, "zone": zone });
             if let Some(c) = r.get("cls").and_then(|c| c.str()).filter(|c| (3..=12).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_uppercase())) { m["cls"] = json!(c) }
@@ -182,6 +182,8 @@ mod tests {
         assert_eq!(r.len(), 2, "a run under 2 minutes is left out: {r:?}");
         assert_eq!(r[0], json!({ "at": 3000, "secs": 900, "value": 9000, "kills": 3, "zone": "Westfall" }), "newest first; a bad class and level are dropped, the run stays");
         assert_eq!(r[1], json!({ "at": 1000, "secs": 600, "value": 5000, "kills": 40, "zone": "Elwynn Forest", "cls": "PRIEST", "lvl": 12, "top": 2589 }), "no position, no bags");
+        // the addon values loot at market price less the auction cut, so a real recap has a fraction of a copper: five of a player's six farms were dropped here
+        assert_eq!(read_runs(&sv.replace("= 9000", "= 30926.95"))[0]["value"], json!(30927));
         assert!(read_runs(&sv.replace("[\"farms\"] = 2", "[\"farms\"] = 1")).is_empty(), "consent given under the old text: the finished farms stay home");
         assert!(read_runs("garbage {{").is_empty());
     }

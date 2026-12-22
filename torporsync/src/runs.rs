@@ -55,6 +55,11 @@ pub(crate) fn items(v: Option<&lua::Lv>) -> Vec<&lua::Lv> {
     match v { Some(lua::Lv::Table(t)) => t.iter().map(|x| &x.1).collect(), _ => vec![] }
 }
 
+/// The instance of a run, as text: the addon writes its number (36), a short name in old entries ("dm").
+fn inst(v: Option<&lua::Lv>) -> Option<String> {
+    int(v, 0, i64::from(u32::MAX)).map(|n| n.to_string()).or_else(|| s(v, 40, false))
+}
+
 /// A stat is text or a plain number (sent as text).
 fn stat(v: &lua::Lv) -> Option<String> {
     match v { lua::Lv::Num(n) if n.is_finite() => Some(if n.fract() == 0.0 { format!("{}", *n as i64) } else { n.to_string() }).filter(|t| t.len() <= 60), x => s(Some(x), 60, true) }
@@ -88,7 +93,7 @@ fn slot(x: &lua::Lv) -> Option<Value> {
     if let Some(v) = opt(x.get("stat"), stat)? { j["stat"] = json!(v) }
     if let Some(v) = opt(x.get("role"), |v| s(Some(v), 6, false).filter(|v| ["tank", "healer", "dps"].contains(&v.as_str())))? { j["role"] = json!(v) }
     if let Some(a) = opt(x.get("award"), |a| {
-        let mut j = json!({ "id": s(a.get("id"), 30, false)?, "name": s(a.get("name"), 40, false)?, "desc": s(a.get("desc"), 120, true)? });
+        let mut j = json!({ "id": s(a.get("id"), 30, false)?, "name": s(a.get("name"), 40, false)?, "desc": opt(a.get("desc"), |v| s(Some(v), 120, true))?.unwrap_or_default() });
         if let Some(v) = opt(a.get("tier"), |v| s(Some(v), 6, false).filter(|v| ["gold", "silver", "bronze"].contains(&v.as_str())))? { j["tier"] = json!(v) }
         Some(j)
     })? { j["award"] = a }
@@ -179,7 +184,7 @@ fn run(x: &lua::Lv, podium: bool, fights: Option<&[&lua::Lv]>) -> Option<(i64, V
     }
     // award numbers ("1.2M damage") are shared player data: only under the "podium" consent, and the run says so (the server keeps none without it)
     if !podium { for sl in slots.iter_mut() { if let Some(o) = sl.as_object_mut() { o.remove("stat"); } } }
-    let mut j = json!({ "id": s(x.get("id"), 80, false)?, "inst": s(x.get("inst"), 40, false)?, "title": s(x.get("title"), 60, false)?, "when": when,
+    let mut j = json!({ "id": s(x.get("id"), 80, false)?, "inst": inst(x.get("inst"))?, "title": s(x.get("title"), 60, false)?, "when": when,
         "dur": int(x.get("dur"), 0, 172800)?, "bosses": int(x.get("bosses"), 0, 60)?, "deaths": int(x.get("deaths"), 0, 999)?, "flawless": flawless, "src": src, "slots": slots });
     // timing layer (all optional): start, splits [{boss, t}], wipes, tier
     if let Some(v) = opt(x.get("start"), |v| int(Some(v), 1, i64::MAX >> 11))? { j["start"] = json!(v) }
@@ -215,7 +220,7 @@ fn run(x: &lua::Lv, podium: bool, fights: Option<&[&lua::Lv]>) -> Option<(i64, V
 fn trophy(x: &lua::Lv) -> Option<(i64, Value)> {
     let when = int(x.get("when"), 1, i64::MAX >> 11)?;
     let mut j = json!({ "id": s(x.get("id"), 80, false)?, "name": s(x.get("name"), 60, false)?, "when": when });
-    if let Some(v) = opt(x.get("inst"), |v| s(Some(v), 40, false))? { j["inst"] = json!(v) }
+    if let Some(v) = opt(x.get("inst"), |v| inst(Some(v)))? { j["inst"] = json!(v) }
     if let Some(v) = opt(x.get("title"), |v| s(Some(v), 60, false))? { j["title"] = json!(v) }
     if let Some(v) = opt(x.get("stat"), stat)? { j["stat"] = json!(v) }
     Some((when, j))
@@ -252,7 +257,7 @@ pub fn runs_in(text: &str) -> Vec<Found> {
 fn raid_try(x: &lua::Lv, podium: bool) -> Option<(i64, Value)> {
     let start = int(x.get("start"), 1, i64::MAX >> 11)?;
     let kill = match x.get("kill") { Some(lua::Lv::Bool(b)) => *b, _ => return None };
-    let mut j = json!({ "id": s(x.get("id"), 100, false)?, "inst": s(x.get("inst"), 40, false)?, "boss": s(x.get("boss"), 60, false)?, "start": start,
+    let mut j = json!({ "id": s(x.get("id"), 100, false)?, "inst": inst(x.get("inst"))?, "boss": s(x.get("boss"), 60, false)?, "start": start,
         "dur": int(x.get("dur"), 0, 4 * 3600)?, "kill": kill, "pct": int(x.get("pct"), 0, 100)? });
     if let Some(n) = opt(x.get("size"), |v| int(Some(v), 1, 40))? { j["size"] = json!(n) }
     if podium {
@@ -381,7 +386,7 @@ fn award(x: &lua::Lv) -> Option<Value> {
     let who = if guild { to } else { non_guild(cls.as_deref().unwrap_or("player")) };
     let mut j = json!({ "run": s(x.get("run"), 80, false)?, "item": int(x.get("item"), 1, 10_000_000)?, "to": who, "at": int(x.get("at"), 1, i64::MAX >> 11)? });
     if let Some(v) = opt(x.get("how"), |v| s(Some(v), 12, false).filter(|v| ["roll", "de", "council", "masterloot", "softres", "session"].contains(&v.as_str())))? { j["how"] = json!(v) }
-    if let Some(v) = opt(x.get("inst"), |v| s(Some(v), 40, false))? { j["inst"] = json!(v) }
+    if let Some(v) = opt(x.get("inst"), |v| inst(Some(v)))? { j["inst"] = json!(v) }
     Some(j)
 }
 
@@ -457,6 +462,20 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_run_as_the_addon_writes_it_goes_up() {
+        // `inst` is the number of the instance (Tracker.lua, GetInstanceInfo), never a short name: every run and trophy was dropped here without a word
+        let run = GOOD.replace("[\"inst\"] = \"dm\"", "[\"inst\"] = 36").replace(", [\"desc\"] = \"Best\"", "");
+        let t = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["podium"] = true }} }}, ["chars"] = {{ ["Ann Stone-Stone"] = {{ ["runs"] = {{ {run} }},
+            ["trophies"] = {{ {{ ["id"] = "mvp", ["name"] = "MVP", ["when"] = 5, ["inst"] = 36, ["title"] = "Deadmines", ["stat"] = 3.5, ["key"] = "mvp-5" }} }},
+            ["awards"] = {{ {{ ["up"] = true, ["run"] = "36-5", ["inst"] = 36, ["item"] = 5191, ["to"] = "Ann Stone", ["guild"] = true, ["cls"] = "ROGUE", ["at"] = 6, ["how"] = "roll" }} }} }} }} }}"#);
+        let (c, r, tr) = runs_in(&t).remove(0);
+        assert_eq!((c.as_str(), r[0].1["inst"].clone(), r[0].1["slots"][0]["award"]["desc"].clone()), ("Ann Stone-Stone", json!("36"), json!("")));
+        assert_eq!((tr[0].1["inst"].clone(), tr[0].1["stat"].clone()), (json!("36"), json!("3.5")));
+        assert_eq!(awards_in(&t)[0].1[0]["inst"], json!("36"));
+        assert!(runs_in(&sv(&GOOD.replace("[\"inst\"] = \"dm\"", "[\"inst\"] = 36.5"))).is_empty(), "not an instance");
+    }
 
     #[test]
     fn raid_tries_go_up_with_meters_only_under_the_podium_consent() {
