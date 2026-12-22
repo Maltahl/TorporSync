@@ -220,7 +220,7 @@ pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
                 }
                 Err(e) => {
                     dirs.log(&format!("ladder upload ({key}): {e}"));
-                    if e.downcast_ref::<crate::api::Retryable>().is_some() { return }
+                    if e.downcast_ref::<crate::api::Retryable>().is_some() || crate::api::unlinked(&e) { return }
                     // refused (wrong realm, clock, size): this scan is never sent again; the next scan tries
                     let _ = dirs.update_state(|st| { st.price_marks.insert(key.clone(), Mark { raw: l.at.min(now), ..Default::default() }); }); // a clock ahead: no future mark
                 }

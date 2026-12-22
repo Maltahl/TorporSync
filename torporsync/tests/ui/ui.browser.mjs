@@ -1,7 +1,7 @@
 // TorporSync window in headless Chromium (global playwright-core, never in a package file). Opt-in: TS_UI_BROWSER=1.
 // Starts `target/debug/torporsync ui --no-browser` against a tiny mock site and a fake WoW folder, then for every screen at 1280 and
 // 360 px: no console errors, no horizontal scroll at 360, every interactive element reachable by Tab with a visible focus outline,
-// rendered text contrast >= 4.5:1. Flows: pick a folder, a bad path, link (cancelled, then with a busy site), Sync now, log filter, a pause switch.
+// rendered text contrast >= 4.5:1. Flows: pick a folder, a bad path, link (cancelled, then with a busy site), Sync now, log filter, a pause switch, linked again.
 // Screenshots go to $EVIDENCE_DIR (default ~/.cache/claude-tmp/ui-shots/4.26-tsui).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -225,6 +225,15 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     const cfg = JSON.parse(readFileSync(join(tmp, "ts/config/config.json"), "utf8"));
     assert.deepEqual(cfg.upload_veto, ["prices"]);
     assert.ok(wowA && wowB);
+
+    // linked again while it syncs with the old link: the page the player is on says what to do, not that all is well
+    await go("account");
+    page.once("dialog", (d) => d.accept());
+    await page.click("text=Unlink");
+    await page.click("text=Link this computer");
+    await page.waitForSelector("text=Token", { timeout: 15000 });
+    assert.match(await page.textContent("main"), /Restart TorporSync.*Close TorporSync and open it again/s);
+    assert.ok(!/Your character goes up/.test(await page.textContent("main")));
 
     // ---- every screen at both widths
     for (const size of [1280, 360]) for (const s of SCREENS) await audit(s, size);

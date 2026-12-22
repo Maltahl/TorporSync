@@ -1847,6 +1847,52 @@ fn a_new_link_sends_what_the_server_keeps_per_computer_once_more() {
     assert_eq!(pass(), four, "the lists are empty now");
 }
 
+// ... and one that was silent for 30 days is gone as well (server/db.js ownRows), with the link it still has: the laptop alone played for a month, then the PC starts again
+#[test]
+fn a_computer_that_was_silent_for_30_days_sends_it_once_more_too() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|_| (200, json("{}")));
+    let (t, d) = accounts(&[("A", &per_computer(1))]);
+    d.token_set("tok").unwrap();
+    d.update_config(|c| c.api = Some(m.base.clone())).unwrap();
+    let start = |days: u64| { // so long after the last time
+        d.update_state(|st| if let Some(r) = &mut st.last_down { r.at -= days * 86400 }).unwrap();
+        run::sync_once(&d, t.path()).unwrap();
+        torporsync::farms::post_farms(&Api::new(&m.base, Some("tok".into())), &d, t.path());
+        let mut l = calls(&m);
+        l.retain(|c| c.starts_with("POST"));
+        l.sort();
+        l
+    };
+    let four = ["POST /api/sync/farms", "POST /api/sync/pvplists", "POST /api/sync/ratings", "POST /api/sync/routes"];
+    assert_eq!(start(0).len(), 5, "and the error reports");
+    assert!(start(0).is_empty() && start(29).is_empty());
+    assert_eq!(start(31), four);
+    assert!(start(0).is_empty(), "once");
+}
+
+// ... and until TorporSync is restarted what runs still has the old link, which the site refuses (401). That is no answer about what was sent: the ladders of a scan, the
+// treasurer's bank log and a soft-reserve list were given up then, and did not go up with the new link either
+#[test]
+fn a_refused_link_gives_no_upload_up() {
+    let m = mock(|r| if r.1.starts_with("/api/raid/") { (200, sr_raid_json()) } else if r.2.as_deref() == Some("Bearer old") { (401, json(r#"{"error":"bad_token","message":"Unknown or revoked sync token"}"#)) } else { (200, json(r#"{"stored":1}"#)) });
+    let now = unix_now();
+    let sv = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["prices"] = true, ["duesbank"] = true }}, ["ver"] = {{ ["prices"] = 3 }} }}, ["srQueue"] = {{ {{ ["code"] = "QbY6DPKd", ["at"] = 100 }} }},
+        ["ah"] = {{ ["-Alliance"] = {{ ["full"] = true, ["at"] = {now}, ["dist"] = {{ [2592] = {{ 10, 5 }} }} }} }}, ["guildbank"] = {{ ["G-R"] = {{ ["log"] = {{ {{ ["t"] = {now}, ["k"] = "deposit", ["who"] = "Bo Vale", ["a"] = 300000 }} }} }} }} }}"#);
+    let (t, d) = accounts(&[("A", sv.as_bytes())]);
+    let pass = |token: &str| {
+        let api = Api::new(&m.base, Some(token.into()));
+        torporsync::prices::post_prices(&api, &d, t.path());
+        torporsync::dues::post_bank(&api, &d, t.path());
+        let acked = torporsync::softres::post_with(&api, &d, t.path(), &m.base).len();
+        (calls(&m).into_iter().filter(|c| c.starts_with("POST")).collect::<Vec<_>>(), acked)
+    };
+    let three = ["POST /api/sync/ah-ladder", "POST /api/sync/treasury", "POST /api/sync/softres"].map(String::from).to_vec();
+    assert_eq!(pass("old"), (three.clone(), 0));
+    assert_eq!(pass("new"), (three, 1), "the new link");
+    assert_eq!(pass("new"), (vec![], 0), "once");
+}
+
 // I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
 // says which one. And a book the site refuses for its realm went up again in full at every /reload
 #[test]
@@ -1919,6 +1965,14 @@ fn a_no_beside_a_yes_counts_while_the_kind_is_paused() {
         want("B's again after the pause", pass(&d, t.path()), &["POST"]);
         pause(&d, true);
         want("paused again, A's No is done", pass(&d, t.path()), &[]);
+        // the set went up before 0.6.5, which is the first to note whose it is (or from another folder: the game moved): the next pass notes it, nothing new or not
+        let (t, d) = accounts(&[("A", &sv(kind, "true", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        pass(&d, t.path());
+        d.update_state(|st| for m in [&mut st.rating_sent, &mut st.lfg_sent, &mut st.route_sent] { m.retain(|k, _| k.ends_with("all")) }).unwrap();
+        want("updated, nothing new", pass(&d, t.path()), &[]);
+        pause(&d, true);
+        put(t.path(), "A", &sv(kind, "false", "Dax Holt"));
+        want("updated, paused, A says No", pass(&d, t.path()), &["DELETE"]);
         let (t, d) = accounts(&[("A", &sv(kind, "false", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
         want("A never shared", pass(&d, t.path()), &["POST"]);
         pause(&d, true);
@@ -1938,6 +1992,12 @@ fn a_refusal_reads_as_the_sites_sentence() {
     let away = Api::new("http://127.0.0.1:1", None);
     let e = away.ratings(&serde_json::json!({})).unwrap_err().to_string();
     assert!(e.contains("the guild site did not answer") && e.contains("refused") && !e.contains("127.0.0.1"), "{e}");
+    // 200 and a web page: something between here and the site answered (a filter, a login page). It passes, and "error decoding response body for url (...)" says nothing
+    let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let page = Api::new(&format!("http://{}", srv.server_addr().to_ip().unwrap()), None);
+    std::thread::spawn(move || for r in srv.incoming_requests() { let _ = r.respond(tiny_http::Response::from_string("<html></html>").with_header("Content-Type: text/html; charset=utf-8".parse::<tiny_http::Header>().unwrap())); });
+    let e = page.link_start("x").unwrap_err();
+    assert!(e.to_string() == "a web page came back, not the guild site's answer" && e.downcast_ref::<api::Retryable>().is_some(), "{e}");
     // the game stopped half-way through its file: what to do about it, not only what the parser missed
     let (t, d) = accounts(&[("A", HALF)]);
     let e = up::upload_file(&away, &d, &t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua"), &[]).unwrap_err().to_string();

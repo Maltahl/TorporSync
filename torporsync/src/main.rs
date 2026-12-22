@@ -155,7 +155,11 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
-        Cmd::Link => run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, run::LINK_POLL),
+        Cmd::Link => {
+            run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, run::LINK_POLL)?;
+            if torporsync::ui::live_instance(&dirs).is_some() { println!("TorporSync is running with the old link: close it and start it again.") }
+            Ok(())
+        }
         Cmd::Ui { no_browser, headless_check, shortcut } => {
             if shortcut {
                 println!("Shortcut made: {}", torporsync::shortcut::create()?.display());
