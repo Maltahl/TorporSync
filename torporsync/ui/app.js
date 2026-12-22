@@ -94,9 +94,9 @@ function route() {
   timer = null;
   renderNav();
   document.title = "TorporSync - " + SCREENS.find((s) => s[0] === current)[1];
-  const main = $("#main");
+  const main = $("#main"), had = main.contains(document.activeElement) && document.activeElement.id; // the same page drawn again: the cursor stays in its box
   main.replaceChildren(h("p", { class: "muted", text: "Loading..." }));
-  views[current](main).catch(fail);
+  views[current](main).then(() => { if (had && document.activeElement === document.body) document.getElementById(had)?.focus(); }).catch(fail);
 }
 
 function poll(fn, ms) {
@@ -323,7 +323,6 @@ async function vChars(main) {
 
 let follow = true, logQ = ""; // the page is drawn again after Sync now: both stay as they were
 async function vLog(main) {
-  const typing = document.activeElement?.id === "q";
   const filter = h("input", { type: "search", id: "q", "aria-label": "Filter the log", placeholder: "Filter", value: logQ });
   const well = h("div", { class: "well", tabindex: "0", role: "log", "aria-label": "TorporSync log" });
   let text = "";
@@ -341,7 +340,6 @@ async function vLog(main) {
       h("button", { class: "btn", type: "button", text: "Copy", onclick: async () => { try { await navigator.clipboard.writeText(text); toast("Copied (secrets are hidden)."); } catch { toast("Select the text and copy it yourself.", true); } } }),
       h("button", { class: "btn", type: "button", text: "Open log folder", onclick: () => api("POST", "/api/open", { target: "log" }).catch(fail) })),
     well));
-  if (typing) filter.focus();
   await draw();
   poll(draw, 5000);
 }
