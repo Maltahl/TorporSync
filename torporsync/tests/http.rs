@@ -1945,6 +1945,12 @@ fn a_refusal_reads_as_the_sites_sentence() {
     let away = Api::new("http://127.0.0.1:1", None);
     let e = away.ratings(&serde_json::json!({})).unwrap_err().to_string();
     assert!(e.contains("the guild site did not answer") && e.contains("refused") && !e.contains("127.0.0.1"), "{e}");
+    // 200 and a web page: something between here and the site answered (a filter, a login page). It passes, and "error decoding response body for url (...)" says nothing
+    let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let page = Api::new(&format!("http://{}", srv.server_addr().to_ip().unwrap()), None);
+    std::thread::spawn(move || for r in srv.incoming_requests() { let _ = r.respond(tiny_http::Response::from_string("<html></html>").with_header("Content-Type: text/html; charset=utf-8".parse::<tiny_http::Header>().unwrap())); });
+    let e = page.link_start("x").unwrap_err();
+    assert!(e.to_string() == "a web page came back, not the guild site's answer" && e.downcast_ref::<api::Retryable>().is_some(), "{e}");
     // the game stopped half-way through its file: what to do about it, not only what the parser missed
     let (t, d) = accounts(&[("A", HALF)]);
     let e = up::upload_file(&away, &d, &t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua"), &[]).unwrap_err().to_string();

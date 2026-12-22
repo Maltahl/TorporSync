@@ -176,6 +176,10 @@ impl Api {
         let resp = self.http.execute(r).map_err(network)?;
         let s = resp.status();
         if s.is_success() {
+            // the site never answers with a web page: that is something between here and there (a filter, a login page)
+            if resp.headers().get("content-type").is_some_and(|c| c.as_bytes().starts_with(b"text/html")) {
+                return Err(Retryable("a web page came back, not the guild site's answer".into()).into());
+            }
             return Ok(resp);
         }
         if s.as_u16() == 413 {
