@@ -141,6 +141,9 @@ fn said(body: &str) -> (String, String) {
     (code.into(), if text.starts_with('<') { String::new() } else { text.chars().take(200).collect() })
 }
 
+/// While the player waits for a link: the window's own server answers within 30 seconds, so the site gets less
+const LINK_WAIT: Duration = Duration::from_secs(20);
+
 impl Api {
     pub fn new(base: &str, token: Option<String>) -> Api {
         let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()).user_agent(concat!("torporsync/", env!("CARGO_PKG_VERSION"))).build().expect("http client");
@@ -182,7 +185,7 @@ impl Api {
     }
 
     pub fn link_start(&self, device: &str) -> Result<LinkStart> {
-        let s: LinkStart = self.send(self.req(reqwest::Method::POST, "/api/sync/link/start").json(&json!({ "device": device })))?.json()?;
+        let s: LinkStart = self.send(self.req(reqwest::Method::POST, "/api/sync/link/start").json(&json!({ "device": device })).timeout(LINK_WAIT))?.json()?;
         // the code goes into a URL handed to `cmd /c start` on Windows: letters, digits, - and _ only (no & | ^ ...)
         if s.code.is_empty() || s.code.len() > 64 || !s.code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             anyhow::bail!("the site sent a link code that is not valid");
@@ -191,7 +194,7 @@ impl Api {
     }
     /// None while the member has not confirmed on the site yet.
     pub fn link_poll(&self, poll: &str) -> Result<Option<String>> {
-        let r = self.send(self.req(reqwest::Method::POST, "/api/sync/link/poll").json(&json!({ "poll": poll })))?;
+        let r = self.send(self.req(reqwest::Method::POST, "/api/sync/link/poll").json(&json!({ "poll": poll })).timeout(LINK_WAIT))?;
         let accepted = r.status().as_u16() == 202;
         let v: Value = r.json().unwrap_or(Value::Null);
         if accepted {

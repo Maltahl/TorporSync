@@ -1915,6 +1915,22 @@ fn a_guild_addon_that_cannot_be_replaced_says_why() {
     if let Err(e) = r { assert!(e.to_string().contains("TorporSim_Guild could not be replaced, close the game if it is open") && e.to_string().contains("os error"), "{e}") }
 }
 
+// P-2: a busy site (429, 5xx) or a lost connection does not end a link: the code is good until it expires. Any other refusal does
+#[test]
+fn a_link_waits_through_errors_that_pass() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let site = |answers: Vec<(u16, &'static str)>| {
+        let left = Mutex::new(answers.into_iter());
+        mock(move |r| if r.1.ends_with("/start") { (200, json(r#"{"code":"ABCD-EFGH","poll":"p","expiresIn":30}"#)) } else { let (c, b) = left.lock().unwrap().next().unwrap_or((200, r#"{"token":"tok"}"#)); (c, json(b)) })
+    };
+    let t = tempfile::tempdir().unwrap();
+    let link = |m: &Mock| run::link(&Dirs::under(t.path()), &Api::new(&m.base, None), |_| {}, Duration::from_millis(1));
+    let busy = (429, r#"{"error":"rate_limited","message":"Too many writes: wait a minute"}"#);
+    link(&site(vec![busy, busy, (503, ""), (202, "{}"), busy, busy, (502, "<html></html>")])).unwrap();
+    let e = link(&site(vec![(410, r#"{"error":"gone","message":"Unknown or expired code: start the link again"}"#)])).unwrap_err();
+    assert!(e.to_string().contains("Unknown or expired code"), "{e}");
+}
+
 // P-3: a No to "This is the guild bank character" was carried out again at every start of TorporSync, and emptied the bank page the member's laptop had filled
 #[test]
 fn a_no_to_the_guild_bank_is_carried_out_once_not_at_every_start() {

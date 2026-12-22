@@ -557,6 +557,10 @@ impl Ui {
                 Resp::ok(json!({ "url": url, "code": s.code }))
             }
             ("GET", "/api/link/poll") => Resp::ok(self.link_poll()),
+            ("POST", "/api/link/cancel") => {
+                self.link.lock().unwrap_or_else(|e| e.into_inner()).take(); // or the Account page would go on with it when it is opened again
+                Resp::ok(json!({ "ok": true }))
+            }
             ("POST", "/api/unlink") => {
                 let revoked = self.dirs.token_get().is_none_or(|_| self.site_api().unlink().is_ok());
                 self.dirs.token_clear();
@@ -710,7 +714,10 @@ impl Ui {
 
     fn link_poll(&self) -> Value {
         let mut l = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = l.as_ref() else { return json!({ "state": "error", "msg": "Press \"Link this computer\" first." }) };
+        let Some(s) = l.as_ref() else {
+            // linked already, when the page missed that answer: starting to sync took longer than it waits
+            return if self.dirs.token_get().is_some() { json!({ "state": "linked", "msg": "" }) } else { json!({ "state": "error", "msg": "Press \"Link this computer\" first." }) };
+        };
         if self.now() >= s.expires {
             *l = None;
             return json!({ "state": "expired", "msg": "The link code expired. Press the button again." });
@@ -726,6 +733,8 @@ impl Ui {
                 self.maybe_start();
                 json!({ "state": "linked", "msg": "" })
             }
+            // busy (429, 5xx) or no network: the code stays good until it expires
+            Err(e) if e.downcast_ref::<crate::api::Retryable>().is_some() => json!({ "state": "waiting", "msg": self.scrub(&run::still_waiting(&e)), "code": s.code, "url": s.url }),
             Err(e) => {
                 *l = None;
                 json!({ "state": "error", "msg": self.scrub(&e.to_string()) })

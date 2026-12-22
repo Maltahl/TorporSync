@@ -420,6 +420,9 @@ pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
+/// How often to ask "linked yet?" (ui/app.js the same): the site takes 30 writes a minute from an address, and the browser the player logs in with shares it
+pub const LINK_POLL: Duration = Duration::from_secs(4);
+
 /// Device-code link: show the code, open the site, poll until a token arrives. `open` shows the URL (the browser in the CLI).
 pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> Result<()> {
     let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "this computer".into());
@@ -428,16 +431,28 @@ pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> 
     println!("Link code: {}\nOpen {url} and confirm (logged in).", s.code);
     open(&url);
     let end = Instant::now() + Duration::from_secs(s.expires_in);
+    let mut said = String::new();
     while Instant::now() < end {
-        if let Some(t) = api::retry(&api::backoff()[..2], || api.link_poll(&s.poll))? {
-            linked(dirs, &api.base, &t)?;
-            println!("Linked.");
-            return Ok(());
+        match api.link_poll(&s.poll) {
+            Ok(Some(t)) => {
+                linked(dirs, &api.base, &t)?;
+                println!("Linked.");
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // busy (429, 5xx) or no network: the code stays good until it expires
+                if e.downcast_ref::<api::Retryable>().is_none() { return Err(e) }
+                if said != e.to_string() { said = e.to_string(); println!("{}", still_waiting(&e)) }
+            }
         }
         thread::sleep(interval);
     }
     anyhow::bail!("the code expired; run `torporsync link` again")
 }
+
+/// What the player reads while a link waits and the site could not answer
+pub fn still_waiting(e: &anyhow::Error) -> String { format!("Still waiting, TorporSync asks again in a moment. Last try: {e}") }
 
 pub fn open_browser(url: &str) {
     let r = if cfg!(windows) {
