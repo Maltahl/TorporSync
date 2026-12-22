@@ -60,7 +60,7 @@ fn auto_backup(dirs: &Dirs, wow: &Path) {
     match crate::backup::snapshot(wow, &dirs.backups(), &crate::backup::picked(&dirs.load().backup_addons), now, false) {
         Ok(Some(id)) => dirs.log(&format!("config backup {id} taken")),
         Ok(None) => {}
-        Err(e) => dirs.log(&format!("config backup: {e}")),
+        Err(e) => dirs.log(&format!("config backup: {e:#}")),
     }
 }
 
@@ -361,7 +361,7 @@ fn speak(dirs: &Dirs, wow: &Path, text: &str) -> Option<u8> {
     match voice::write_slot(&addons(wow), n, text, &|t, out| voice::piper_ogg(&cfg, &dirs.data, t, out)) {
         Ok(()) => Some(n),
         Err(e) => {
-            dirs.log(&format!("voice: {e}"));
+            dirs.log(&format!("voice: {e:#}"));
             let _ = dirs.update_state(|st| voice::release(st, n));
             None
         }

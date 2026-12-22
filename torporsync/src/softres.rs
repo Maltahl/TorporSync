@@ -161,7 +161,7 @@ fn fetch_raid(http: &reqwest::blocking::Client, base: &str, code: &str) -> Resul
     let resp = http.get(format!("{base}/api/raid/{code}")).send().map_err(|e| anyhow::anyhow!("network: {e}"))?;
     let s = resp.status().as_u16();
     if s != 200 {
-        bail!("HTTP {s}");
+        bail!("softres.it answered HTTP {s}");
     }
     resp.json().map_err(|e| anyhow::anyhow!("bad json: {e}"))
 }

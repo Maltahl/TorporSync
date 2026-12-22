@@ -1,5 +1,5 @@
 //! Client for the aggro.torpor.dk sync API (docs/plans/2026-12-07-sync-protocol.md, section "TorporSync").
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, io::Read, sync::Mutex, time::Duration};
@@ -82,6 +82,19 @@ impl std::fmt::Display for Retryable {
 }
 impl std::error::Error for Retryable {}
 
+/// Any other refusal (4xx), with the site's own short word for why ("wrong_realm")
+#[derive(Debug)]
+pub struct Refused {
+    pub code: String,
+    text: String,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.text)
+    }
+}
+impl std::error::Error for Refused {}
+
 /// Run `f`, retrying Retryable errors after each delay in `delays` (so delays.len()+1 tries).
 pub fn retry<T>(delays: &[Duration], mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut i = 0;
@@ -118,10 +131,14 @@ pub fn update_ok(p: &str) -> bool {
     p.len() <= 16000 && matches!((it.next(), it.next(), it.next(), it.next()), (Some(a), Some(b), Some(c), None) if a.len() == 16 && a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) && b64(b) && b64(c))
 }
 
-/// The sentence in the site's answer {"error":{"code","message"}}; anything else as it came (at most 200 characters)
-fn said(body: &str) -> String {
+/// (code, sentence) of the site's refusal, {"error": "<code>", "message": "<sentence>"} or the older {"error": {"code", "message"}}. Without a sentence the body as it came
+/// (at most 200 characters), nothing for a web page: that is the proxy's in front of the site, or a hotel's login.
+fn said(body: &str) -> (String, String) {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    v["error"]["message"].as_str().unwrap_or(body).chars().take(200).collect()
+    let e = &v["error"];
+    let code = e.as_str().or(e["code"].as_str()).unwrap_or("");
+    let text = v["message"].as_str().or(e["message"].as_str()).unwrap_or(if code.is_empty() { body.trim() } else { code });
+    (code.into(), if text.starts_with('<') { String::new() } else { text.chars().take(200).collect() })
 }
 
 impl Api {
@@ -137,7 +154,11 @@ impl Api {
         }
     }
     fn send(&self, r: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
-        let network = |e: reqwest::Error| anyhow::Error::new(Retryable(format!("network: {}", e.without_url())));
+        // the innermost reason ("Connection refused"): reqwest itself only says "error sending request"
+        let network = |e: reqwest::Error| {
+            let why = std::iter::successors(Some(&e as &dyn std::error::Error), |x| x.source()).last().map(|x| x.to_string()).unwrap_or_default();
+            anyhow::Error::new(Retryable(format!("the guild site did not answer ({why})")))
+        };
         let r = r.build().map_err(network)?;
         let (path, body) = (r.url().path(), r.body().and_then(|b| b.as_bytes()).unwrap_or_default());
         let gave_up = format!("HTTP 413: {path} is too big for the guild site ({} KB), not sent again until it changes", body.len() / 1000);
@@ -155,8 +176,9 @@ impl Api {
             crate::status::error(&gave_up);
             bail!(gave_up)
         }
-        let msg = format!("HTTP {}: {}", s.as_u16(), said(&resp.text().unwrap_or_default()));
-        if s.is_server_error() || s.as_u16() == 429 { Err(Retryable(msg).into()) } else { Err(anyhow!(msg)) }
+        let (code, text) = said(&resp.text().unwrap_or_default());
+        let text = format!("HTTP {}: {}", s.as_u16(), if text.is_empty() { s.canonical_reason().unwrap_or("no reason given") } else { &text });
+        if s.is_server_error() || s.as_u16() == 429 { Err(Retryable(text).into()) } else { Err(Refused { code, text }.into()) }
     }
 
     pub fn link_start(&self, device: &str) -> Result<LinkStart> {
@@ -463,9 +485,9 @@ mod said_tests {
     use super::said;
     #[test]
     fn an_error_shows_the_sites_sentence_not_its_json() {
-        assert_eq!(said(r#"{"error":{"code":"forbidden","message":"Not your guild character"}}"#), "Not your guild character");
-        assert_eq!(said("<html>502 Bad Gateway</html>"), "<html>502 Bad Gateway</html>");
-        assert_eq!(said(r#"{"ok":false}"#), r#"{"ok":false}"#);
-        assert_eq!(said(&"ø".repeat(300)).chars().count(), 200);
+        // server/app.js: out = { error: e.code, message: e.message }
+        for (body, code, text) in [(r#"{"error":"forbidden","message":"Not your guild character"}"#, "forbidden", "Not your guild character"), (r#"{"error":{"code":"forbidden","message":"Not your guild character"}}"#, "forbidden", "Not your guild character"),
+            (r#"{"error":"wrong_realm"}"#, "wrong_realm", "wrong_realm"), ("<html>502 Bad Gateway</html>", "", ""), (r#"{"ok":false}"#, "", r#"{"ok":false}"#)] { assert_eq!(said(body), (code.into(), text.into())) }
+        assert_eq!(said(&"ø".repeat(300)).1.chars().count(), 200);
     }
 }

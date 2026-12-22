@@ -439,6 +439,11 @@ fn consent_is_read_per_account_and_veto_and_skip_are_saved() {
     t.post(&s, "/api/veto", serde_json::json!({ "kind": "prices", "on": false }));
     assert!(t.dirs.load().upload_veto.is_empty());
     assert_eq!(t.post(&s, "/api/chars/skip", serde_json::json!({ "name": "", "realm": "x", "skip": true })).status, 400);
+    // a setting that cannot be saved says so, and why
+    fs::remove_dir_all(&t.dirs.config).unwrap();
+    fs::write(&t.dirs.config, "a file where the folder belongs").unwrap();
+    let r = t.post(&s, "/api/veto", serde_json::json!({ "kind": "prices", "on": true }));
+    assert!(r.status == 500 && r.json()["error"].as_str().unwrap().starts_with("The setting could not be saved: ") && r.body.contains("os error"), "{}", r.body);
 }
 
 // ---- the veto and skip switches act inside the upload modules (no window needed)

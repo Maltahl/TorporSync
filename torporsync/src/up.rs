@@ -1,6 +1,6 @@
 //! Up-sync: TorporSim.lua SavedVariables -> TSIM-CHAR1 strings -> POST /api/import; relay blobs -> POST /api/sync/relay.
 use crate::{api::{self, Api}, config::Dirs, lua};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -157,7 +157,7 @@ fn without_personal(j: &str) -> String {
 /// Characters in `cfg.skip_chars` are not sent; with the "personal" kind paused the personal block is left out of each export.
 pub fn upload_file(api: &Api, dirs: &Dirs, path: &Path, delays: &[Duration]) -> Result<(usize, Vec<String>)> {
     let text = read_sv(path)?;
-    let found = extract(&text)?;
+    let found = extract(&text).map_err(|e| anyhow!("the game's TorporSim.lua is not whole, the next /reload or logout writes it again ({e})"))?;
     let keys = char_keys(&text);
     let cfg = dirs.load();
     let known = dirs.load_state().uploaded;

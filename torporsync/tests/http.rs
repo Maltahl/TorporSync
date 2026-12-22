@@ -1751,3 +1751,40 @@ fn linking_again_revokes_the_old_token() {
     assert_eq!((r.1.as_str(), r.2.as_deref()), ("/api/sync/link", Some("Bearer oldtok")));
     assert_eq!(d.token_get().as_deref(), Some("newtok"));
 }
+
+// ---------------------------------------------------------------- 0.6.5, review round 2
+
+// N-4: the site answers {"error": "<code>", "message": "<sentence>"} (server/app.js); the player read all of it as JSON. A page of the proxy in front of it is no sentence either
+#[test]
+fn a_refusal_reads_as_the_sites_sentence() {
+    let said = |status: u16, body: &'static str| Api::new(&mock(move |_| (status, json(body))).base, None).ratings(&serde_json::json!({})).unwrap_err().to_string();
+    assert_eq!(said(403, r#"{"error":"forbidden","message":"char must be one of your own characters in the guild"}"#), "HTTP 403: char must be one of your own characters in the guild");
+    assert_eq!(said(403, r#"{"error":{"code":"forbidden","message":"Not your guild character"}}"#), "HTTP 403: Not your guild character", "the older shape");
+    for (status, body, want) in [(400, r#"{"error":"wrong_realm"}"#, "HTTP 400: wrong_realm"), (502, "", "HTTP 502: Bad Gateway"), (502, "<html><h1>502</h1></html>", "HTTP 502: Bad Gateway"), (400, "bad", "HTTP 400: bad")] { assert_eq!(said(status, body), want) }
+    // nobody there: why, without the address
+    let away = Api::new("http://127.0.0.1:1", None);
+    let e = away.ratings(&serde_json::json!({})).unwrap_err().to_string();
+    assert!(e.contains("the guild site did not answer") && e.contains("refused") && !e.contains("127.0.0.1"), "{e}");
+    // the game stopped half-way through its file: what to do about it, not only what the parser missed
+    let (t, d) = accounts(&[("A", HALF)]);
+    let e = up::upload_file(&away, &d, &t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua"), &[]).unwrap_err().to_string();
+    assert!(e.contains("the next /reload or logout writes it again"), "{e}");
+}
+
+// N-4: "guild sync: install TorporSim" was all the window said when the game held the addon's folder (Windows). Here a backup that cannot be removed stands in the way
+#[cfg(unix)]
+#[test]
+fn a_guild_addon_that_cannot_be_replaced_says_why() {
+    let zip = make_zip(&[("TorporSim_Guild/TorporSim_Guild.toc", "v1")]);
+    let m = mock(move |r| if r.1.ends_with("/version") { (200, json(r#"{"build":"b1"}"#)) } else { (200, zip.clone()) });
+    let t = tempfile::tempdir().unwrap();
+    let ad = t.path().join("AddOns");
+    let held = ad.join("TorporSim_Guild.bak/Media");
+    fs::create_dir_all(&held).unwrap();
+    fs::write(held.join("a.tga"), "x").unwrap();
+    let mode = |m| fs::set_permissions(&held, std::os::unix::fs::PermissionsExt::from_mode(m));
+    mode(0o555).unwrap();
+    let r = down::sync_guild(&Api::new(&m.base, Some("t".into())), &Dirs::under(t.path()), &ad, &[]);
+    let _ = mode(0o755); // or the temporary folder could not be cleaned up (root has removed it: then there is nothing to say)
+    if let Err(e) = r { assert!(e.to_string().contains("TorporSim_Guild could not be replaced, close the game if it is open") && e.to_string().contains("os error"), "{e}") }
+}
