@@ -81,6 +81,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
     inbox::install(&addons(&wow))?;
     write_sync(&api, &dirs, &wow, &[], false)?;
     dirs.log(&format!("running against {}", wow.display()));
+    after_a_silence(&dirs);
     let mut hs = vec![];
     {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
@@ -177,6 +178,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
 pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Api::new(&dirs.api(), Some(token));
+    after_a_silence(dirs);
     let mut bank = crate::guildbank::start(dirs, wow);
     let mut upped = 0;
     let mut failed = false;
@@ -404,18 +406,27 @@ pub fn answer_loop(api: &Api, dirs: &Dirs, wow: &Path, wait: u64) {
     }
 }
 
-/// Save the token of a new link and revoke the one this computer had: a token left alive would count as another computer for 30 days, and what it sent
-/// (ratings, PvP lists) would stay beside what this one sends. To the server a new link is a new computer: what it keeps per computer (ratings, PvP lists, farm loot,
-/// dungeon routes) is nobody's now and the next upload of the member's other computer replaces it, so it goes up once more. The marks become 0, no hash of anything, and
-/// stay marks: a list that is empty by now goes up as well. Those of a carried out No and of the error reports (one list per account) are left alone.
-pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
-    let old = dirs.token_get().filter(|o| o != token);
-    dirs.token_set(token)?;
-    if let Some(e) = old.and_then(|o| Api::new(base, Some(o)).unlink().err()) { dirs.log(&format!("the old link could not be revoked: {e}")) }
+/// To the server a new link is a new computer, and one that was silent for 30 days is gone (server/db.js ownRows): what it keeps per computer (ratings, PvP lists, farm
+/// loot, dungeon routes) is nobody's then and the next upload of the member's other computer replaces it, so it goes up once more. The marks become 0, no hash of anything,
+/// and stay marks: a list that is empty by now goes up as well. Those of a carried out No and of the error reports (one list per account) are left alone.
+fn send_again(dirs: &Dirs) {
     let _ = dirs.update_state(|st| {
         let sets = st.rating_sent.iter_mut().chain(&mut st.farm_sent).chain(&mut st.route_sent).filter(|(k, _)| !k.starts_with("forgot|") && !k.starts_with("errors|"));
         for (_, h) in sets.chain(st.lfg_sent.iter_mut().filter(|(k, _)| k.starts_with("pvp|"))) { *h = 0 }
     });
+}
+/// Before the first pass of a start. While TorporSync runs it asks for the guild addon every 15 minutes: so long ago it last ran.
+fn after_a_silence(dirs: &Dirs) {
+    if dirs.load_state().last_down.is_some_and(|r| r.at + 30 * 86400 < now_secs()) { send_again(dirs) }
+}
+
+/// Save the token of a new link and revoke the one this computer had: a token left alive would count as another computer for 30 days, and what it sent
+/// (ratings, PvP lists) would stay beside what this one sends.
+pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
+    let old = dirs.token_get().filter(|o| o != token);
+    dirs.token_set(token)?;
+    if let Some(e) = old.and_then(|o| Api::new(base, Some(o)).unlink().err()) { dirs.log(&format!("the old link could not be revoked: {e}")) }
+    send_again(dirs);
     dirs.log("linked");
     Ok(())
 }

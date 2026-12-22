@@ -1800,6 +1800,30 @@ fn a_new_link_sends_what_the_server_keeps_per_computer_once_more() {
     assert_eq!(pass(), four, "the lists are empty now");
 }
 
+// ... and one that was silent for 30 days is gone as well (server/db.js ownRows), with the link it still has: the laptop alone played for a month, then the PC starts again
+#[test]
+fn a_computer_that_was_silent_for_30_days_sends_it_once_more_too() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|_| (200, json("{}")));
+    let (t, d) = accounts(&[("A", &per_computer(1))]);
+    d.token_set("tok").unwrap();
+    d.update_config(|c| c.api = Some(m.base.clone())).unwrap();
+    let start = |days: u64| { // so long after the last time
+        d.update_state(|st| if let Some(r) = &mut st.last_down { r.at -= days * 86400 }).unwrap();
+        run::sync_once(&d, t.path()).unwrap();
+        torporsync::farms::post_farms(&Api::new(&m.base, Some("tok".into())), &d, t.path());
+        let mut l = calls(&m);
+        l.retain(|c| c.starts_with("POST"));
+        l.sort();
+        l
+    };
+    let four = ["POST /api/sync/farms", "POST /api/sync/pvplists", "POST /api/sync/ratings", "POST /api/sync/routes"];
+    assert_eq!(start(0).len(), 5, "and the error reports");
+    assert!(start(0).is_empty() && start(29).is_empty());
+    assert_eq!(start(31), four);
+    assert!(start(0).is_empty(), "once");
+}
+
 // I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
 // says which one. And a book the site refuses for its realm went up again in full at every /reload
 #[test]
