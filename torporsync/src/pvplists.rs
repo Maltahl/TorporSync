@@ -21,7 +21,6 @@ fn text(v: Option<&lua::Lv>, max: usize) -> Option<String> {
     let s = v?.str()?.trim();
     (!s.is_empty() && s.chars().count() <= max && !s.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '|'))).then(|| s.to_string())
 }
-fn short(s: &str) -> &str { s.split('-').next().unwrap_or(s) }
 fn int(v: Option<&lua::Lv>) -> Option<i64> { v?.num().filter(|n| n.is_finite() && n.fract() == 0.0).map(|n| n as i64) }
 
 fn entries(t: Option<&lua::Lv>, max: usize) -> Vec<&lua::Lv> {
@@ -36,7 +35,7 @@ fn list_rows(t: Option<&lua::Lv>) -> Vec<Value> {
         .into_iter()
         .filter_map(|e| {
             let n = e.get("n")?.str().filter(|s| ok_name(s))?;
-            let by = e.get("by")?.str().map(short).filter(|s| ok_name(s))?;
+            let by = e.get("by")?.str().map(up::short_name).filter(|s| ok_name(s))?;
             let at = int(e.get("t")).filter(|t| *t > 1_000_000_000)?;
             let mut o = json!({ "n": n, "t": at, "by": by });
             if let Some(c) = e.get("c").and_then(|c| c.str()).filter(|c| !c.is_empty() && c.len() <= 12 && c.bytes().all(|b| b.is_ascii_lowercase())) { o["c"] = c.into(); }
@@ -52,12 +51,12 @@ fn bounty_rows(t: Option<&lua::Lv>) -> Vec<Value> {
         .filter_map(|e| {
             let id = e.get("id")?.str().filter(|s| (4..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))?;
             let n = e.get("k")?.str().filter(|s| ok_name(s))?;
-            let by = e.get("by")?.str().map(short).filter(|s| ok_name(s))?;
+            let by = e.get("by")?.str().map(up::short_name).filter(|s| ok_name(s))?;
             let g = int(e.get("g")).filter(|g| (1..=999_999).contains(g))?;
             let (at, exp) = (int(e.get("at"))?, int(e.get("exp"))?);
             let proof = match e.get("w") { Some(lua::Lv::Table(w)) => w.len().min(40), _ => 0 };
             let mut o = json!({ "id": id, "n": n, "g": g, "at": at, "exp": exp, "by": by, "proof": proof });
-            if let Some(c) = text(e.get("claim"), 24) { o["claim"] = c.into(); }
+            if let Some(c) = text(e.get("claim"), 48) { o["claim"] = c.into(); }
             if e.get("paid") == Some(&lua::Lv::Bool(true)) { o["paid"] = true.into(); }
             Some(o)
         })
@@ -75,7 +74,7 @@ pub fn read(text_: &str) -> Option<(bool, Value)> {
         let p = v.get("pvplists");
         body = json!({ "kos": list_rows(p.and_then(|p| p.get("kos"))), "black": list_rows(p.and_then(|p| p.get("black"))), "bounties": bounty_rows(p.and_then(|p| p.get("bounty"))) });
         if let Some(h) = p.and_then(|p| p.get("hunt"))
-            && let (Some(by), Some(kills), Some(seen)) = (h.get("by").and_then(|b| b.str()).map(short).filter(|s| ok_name(s)), int(h.get("kills")), int(h.get("seen")))
+            && let (Some(by), Some(kills), Some(seen)) = (h.get("by").and_then(|b| b.str()).map(up::short_name).filter(|s| ok_name(s)), int(h.get("kills")), int(h.get("seen")))
             && (0..=1_000_000).contains(&kills) && (0..=1_000_000).contains(&seen)
         {
             body["hunt"] = json!({ "by": by, "kills": kills, "seen": seen });
@@ -100,13 +99,13 @@ fn union(bodies: Vec<Value>) -> Value {
 
 /// Up-sync (or forget on withdrawal) across account `TorporSim.lua` files.
 pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "pvplists") { return; } // UI "Pause on this computer"
     let files = up::account_files(wow);
     let bodies: Vec<Value> = files.iter().filter_map(|(_, t)| read(t)).filter(|r| r.0).map(|r| r.1).collect();
     let sent = dirs.load_state().lfg_sent;
-    let save = |key: &str, h: u64| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with("pvp-forgot")); st.lfg_sent.insert(key.into(), h); }); };
+    let forgot = sent.keys().any(|k| k.starts_with(FORGOT)); // up to 0.6.4 "pvp-forgot|<account>"
+    let save = |key: &str, h: u64| { let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("pvp|") && !k.starts_with(FORGOT)); st.lfg_sent.insert(key.into(), h); }); };
     if bodies.is_empty() {
-        if sent.contains_key(FORGOT) || !up::withdrawn(&files, "pvplists") { return }
+        if forgot || !up::withdrawn(&files, "pvplists") { return }
         match api.pvplists_forget() {
             Ok(_) => { save(FORGOT, 1); dirs.log("pvplists: sharing is off, the guild server removed your PvP list entries") }
             Err(e) if e.to_string().contains("HTTP 403") => { save(FORGOT, 1); dirs.log(&format!("pvplists forget: {e} (not asked again)")) }
@@ -114,7 +113,8 @@ pub fn post_pvplists(api: &Api, dirs: &Dirs, wow: &Path) {
         }
         return;
     }
-    if sent.contains_key(FORGOT) { let _ = dirs.update_state(|st| st.lfg_sent.remove(FORGOT)); } // a new Yes: the next No counts again
+    if crate::config::vetoed(&dirs.load(), "pvplists") { return } // UI "Pause on this computer"
+    if forgot { let _ = dirs.update_state(|st| st.lfg_sent.retain(|k, _| !k.starts_with(FORGOT))); } // a new Yes: the next No counts again
     let body = union(bodies);
     let h = up::hash(&body.to_string());
     let empty = ["kos", "black", "bounties"].iter().all(|k| body[k].as_array().is_none_or(|a| a.is_empty())) && body.get("hunt").is_none();
@@ -132,7 +132,7 @@ mod tests {
     use super::*;
 
     const SV: &str = r#"TorporSimDB = { comms = { consent = { pvplists = true } }, pvplists = {
-      kos = { ["Evil Orc"] = { n = "Evil Orc", c = "warrior", r = "ganker", t = 1796990000, by = "Ann Stone-Realm", own = true },
+      kos = { ["Evil Orc"] = { n = "Evil Orc", c = "warrior", r = "ganker", t = 1796990000, by = "Ann Stone-PvP", own = true },
               ["Dark Elf"] = { n = "Dark Elf", c = "mage", r = "x", t = 1796990000, by = "Bob Bolt" },
               ["Bad|Name"] = { n = "Bad|Name", t = 1796990000, by = "Ann Stone", own = true } },
       black = { ["Bad Guy"] = { n = "Bad Guy", t = 1796990000, by = "Ann Stone", own = true } },

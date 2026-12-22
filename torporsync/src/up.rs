@@ -51,15 +51,17 @@ pub fn read_sv(p: &Path) -> std::io::Result<String> {
     std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Every WoW account's TorporSim.lua as (path, text); the per-character files hold no TorporSimDB. A file the game holds right now gets a text that does not parse.
+/// Every WoW account's TorporSim.lua as (path, text); the per-character files hold no TorporSimDB. A file that cannot be read right now gets a text that does
+/// not parse: the game holds it, it is empty, or the game has renamed it to TorporSim.lua.bak and not written the new one yet (or crashed there).
 pub fn account_files(wow: &Path) -> Vec<(PathBuf, String)> {
-    let acct = wow.join("WTF").join("Account");
-    saved_variable_files(wow).into_iter().filter(|p| p.ancestors().nth(3) == Some(acct.as_path())).map(|p| { let t = read_sv(&p).unwrap_or_else(|_| "{".into()); (p, t) }).collect()
+    let dirs = std::fs::read_dir(wow.join("WTF/Account")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    dirs.map(|d| d.join("SavedVariables").join(FILE)).filter(|p| p.is_file() || p.with_extension("lua.bak").is_file())
+        .map(|p| { let t = read_sv(&p).ok().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "{".into()); (p, t) }).collect()
 }
 
-/// changed in the last 2 minutes: when it does not parse, the game may be half-way through writing it
+/// changed in the last 2 minutes (the folder, while the file itself is away): when it does not parse, the game may be half-way through writing it
 pub fn fresh(p: &Path) -> bool {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).is_none_or(|a| a.as_secs() < 120)
+    std::fs::metadata(p).or_else(|e| p.parent().map_or(Err(e), std::fs::metadata)).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).is_none_or(|a| a.as_secs() < 120)
 }
 
 /// The member's answer to a sharing question in this file (Consent.lua): Some(true | false); None = never answered, asked again because its text changed, or
@@ -74,6 +76,29 @@ pub fn withdrawn(files: &[(PathBuf, String)], kind: &str) -> bool {
     let said = |b| files.iter().any(|(_, t)| consent(t, kind) == Some(b));
     said(false) && !said(true) && !files.iter().any(|(p, t)| fresh(p) && lua::parse_file(t).is_err())
 }
+
+/// Must the server forget what THIS file (`text`) shared under `kind`? After its explicit No, when no other WoW account here shares it (`withdrawn`), or when its
+/// own data went up from this computer (`sent`). The delete covers the whole login, so the caller then drops its marks and the accounts that say Yes send again.
+pub fn leaves(files: &[(PathBuf, String)], text: &str, kind: &str, sent: bool) -> bool {
+    consent(text, kind) == Some(false) && (sent || withdrawn(files, kind))
+}
+
+/// "Ann Smith-Jones-PvP" -> "Ann Smith-Jones": the character's name in an addon key "<First Surname>-<realm>" (Export.lua CharKey). A surname may hold a "-".
+/// The realm is a ruleset ("PvP", "RP-PvP"), "?", or the surname once more on a client that names no realm.
+pub fn name_of_key(k: &str) -> &str {
+    if let Some((_, rest)) = k.split_once(' ') {
+        let n = rest.len() / 2;
+        if rest.len() % 2 == 1 && rest.as_bytes()[n] == b'-' && rest.as_bytes()[..n] == rest.as_bytes()[n + 1..] { return &k[..k.len() - n - 1] }
+    }
+    own_name(k).or_else(|| k.rsplit_once('-').map(|x| x.0)).unwrap_or(k)
+}
+/// The name without a ruleset behind it ("Ann Stone-PvP" -> "Ann Stone"); None when nothing of the kind follows
+fn own_name(s: &str) -> Option<&str> {
+    let low = s.to_ascii_lowercase();
+    ["-rp-pvp", "-rp-pve", "-pvp", "-pve", "-hardcore", "-?"].iter().find(|t| low.ends_with(*t)).map(|t| &s[..s.len() - t.len()])
+}
+/// The same for a text that is mostly the bare name already (PvpLists.lua `by`): only a ruleset goes
+pub fn short_name(s: &str) -> &str { own_name(s).unwrap_or(s) }
 
 pub fn is_ours(p: &Path) -> bool {
     p.file_name().map(|n| n == FILE).unwrap_or(false) && p.parent().and_then(|d| d.file_name()).map(|n| n == "SavedVariables").unwrap_or(false)
@@ -253,6 +278,15 @@ impl Debounce {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surname_with_a_hyphen_survives_the_realm_tail() {
+        for (key, name) in [("Maltahl Furyvein-PvP", "Maltahl Furyvein"), ("Ann Smith-Jones-PvP", "Ann Smith-Jones"), ("Ann Smith-Jones-RP-PvP", "Ann Smith-Jones"), ("Ann Smith-Jones-Smith-Jones", "Ann Smith-Jones"),
+            ("Ann Smith-Jones-?", "Ann Smith-Jones"), ("Maltahl Furyvein-Furyvein", "Maltahl Furyvein"), ("Alt-PvP", "Alt"), ("Alt", "Alt"), ("Østen Ås-Ås", "Østen Ås"), ("Østen Åse-Hardcore", "Østen Åse")] {
+            assert_eq!(name_of_key(key), name, "{key}");
+        }
+        for (by, name) in [("Ann Smith-Jones", "Ann Smith-Jones"), ("Ann Stone-PvE", "Ann Stone"), ("Ann Smith-Jones-RP-PvE", "Ann Smith-Jones"), ("Bo", "Bo")] { assert_eq!(short_name(by), name) }
+    }
 
     #[test]
     fn crc_and_pack_match_the_addon() {

@@ -1,7 +1,7 @@
 //! GLD-03 shared guild bank, up only: when `TorporSimDB.comms.consent.bankchar == true` ("This is the guild bank character", off by
 //! default), the parts this client read itself (`mine = true`, addon Guild.lua) in `TorporSimDB.bankshare[<guild-realm>]` are posted to
 //! `POST /api/sync/guildbank` (aggro server/guildbank.js) whenever they change. An explicit No calls `DELETE /api/sync/guildbank` once
-//! per change to No. Only account-wide SavedVariables files are read.
+//! per change to No (up::leaves; `state.json board_sent["bank|<file>"]` = this file's bank went up). Only account-wide SavedVariables files are read.
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -82,23 +82,26 @@ pub fn read(text: &str) -> Option<(Option<bool>, Vec<Value>)> {
 pub type Sent = HashMap<PathBuf, u64>;
 
 pub fn post_guildbank(api: &Api, dirs: &Dirs, wow: &Path, sent: &mut Sent) {
-    if crate::config::vetoed(&dirs.load(), "bankchar") { return; } // UI "Pause on this computer"
     let files = up::account_files(wow);
-    // a No in one account never wipes what another account on this computer still shares
-    let gone = up::withdrawn(&files, "bankchar");
-    for (p, text) in files {
-        let Some((yes, posts)) = read(&text) else { continue };
+    let mut reads: Vec<_> = files.iter().filter_map(|(p, t)| read(t).map(|r| (p.clone(), t, r))).collect();
+    reads.sort_by_key(|r| r.2.0 == Some(true)); // a No first: the forget covers the whole login, what another account shares then goes up again in this same pass
+    for (p, text, (yes, posts)) in reads {
         let h = up::hash(&format!("{yes:?}{posts:?}"));
         if sent.get(&p) == Some(&h) {
             continue;
         }
+        let mark = format!("bank|{}", p.display());
         let done = match yes {
-            Some(false) if gone => api.guildbank_forget().map(|_| ()),
-            Some(true) => posts.iter().try_for_each(|b| api.guildbank_post(b).map(|_| ())),
+            Some(false) if up::leaves(&files, text, "bankchar", dirs.load_state().board_sent.contains_key(&mark)) => api.guildbank_forget().map(|_| {
+                sent.clear();
+                let _ = dirs.update_state(|st| st.board_sent.retain(|k, _| !k.starts_with("bank|")));
+            }),
+            Some(true) if !crate::config::vetoed(&dirs.load(), "bankchar") => posts.iter().try_for_each(|b| api.guildbank_post(b).map(|_| ())), // UI "Pause on this computer"
             _ => continue,
         };
         match done {
             Ok(()) => {
+                if yes == Some(true) && !posts.is_empty() && !dirs.load_state().board_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.board_sent.insert(mark, 1)); }
                 sent.insert(p, h);
             }
             Err(e) => {

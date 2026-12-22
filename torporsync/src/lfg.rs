@@ -214,30 +214,24 @@ pub fn read(text: &str, now: i64) -> Option<(bool, Vec<Value>)> {
 /// Up-sync the player's live LFG post (or forget on withdrawal) across account `TorporSim.lua` files.
 /// Returns `true` if any game LFG post was uploaded or deleted on the server (so the caller can refresh `GuildLfg.lua` immediately).
 pub fn post_lfg(api: &Api, dirs: &Dirs, wow: &Path) -> bool {
-    if crate::config::vetoed(&dirs.load(), "lfg") { return false; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let files = up::account_files(wow);
-    let any_yes = files.iter().any(|(p, t)| match read(t, now) {
-        Some(r) => r.0,
-        None => up::fresh(p),
-    });
+    let mut reads: Vec<_> = files.iter().filter_map(|(p, t)| read(t, now).map(|r| (p, t, r))).collect();
+    reads.sort_by_key(|r| r.2.0); // a No first: the forget covers the whole login, what another account shares then goes up again in this same pass
 
     let mut changed_remote = false;
-    for (p, text) in files {
-        let Some((yes, posts)) = read(&text, now) else { continue };
-        if !yes && (any_yes || up::consent(&text, "lfg") != Some(false)) {
-            continue;
-        }
-        let (file, src) = (p.display().to_string(), farms::src_of(&p));
+    for (p, text, (yes, posts)) in reads {
+        let (file, src) = (p.display().to_string(), farms::src_of(p));
         let mark = format!("forgot|{src}");
         if !yes {
-            if dirs.load_state().lfg_sent.contains_key(&mark) {
+            let sent = dirs.load_state().lfg_sent;
+            if sent.contains_key(&mark) || !up::leaves(&files, text, "lfg", sent.contains_key(&file)) {
                 continue;
             }
             let done = |m: &str| {
                 dirs.log(m);
                 let _ = dirs.update_state(|st| {
-                    st.lfg_sent.remove(&file);
+                    for (f, _) in &files { st.lfg_sent.remove(&f.display().to_string()); }
                     st.lfg_sent.insert(mark.clone(), 1);
                 });
             };
@@ -251,6 +245,7 @@ pub fn post_lfg(api: &Api, dirs: &Dirs, wow: &Path) -> bool {
             }
             continue;
         }
+        if crate::config::vetoed(&dirs.load(), "lfg") { continue } // UI "Pause on this computer"
         if dirs.load_state().lfg_sent.contains_key(&mark) {
             let _ = dirs.update_state(|st| st.lfg_sent.remove(&mark));
         }

@@ -161,20 +161,20 @@ pub fn delta(b: &Book, mark: &Mark, now: i64) -> Delta {
 /// Upload the deltas of every consenting book, in chunks; the mark moves after each stored chunk, so a big first upload spreads over the
 /// server's hourly limit instead of starting over. A 429, 5xx or network error ends the pass. Errors are logged.
 pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "prices") { return; } // UI "Pause on this computer"
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let files = up::account_files(wow);
-    // the server's forget is user-wide: while any account here still says yes, a No elsewhere (an alt account) forgets nothing;
-    // a file WoW is half-way through writing (unparsed, changed in the last 2 minutes) may be that yes: no forget this pass
-    let any_yes = files.iter().any(|(p, t)| match read(t) { Some(r) => r.0, None => up::fresh(p) });
-    for (p, text) in files {
-        let Some((yes, books, lads)) = read(&text) else { continue };
-        if !yes && (any_yes || up::consent(&text, "prices") != Some(false)) { continue }
+    let mut reads: Vec<_> = files.iter().filter_map(|(p, t)| read(t).map(|r| (p, t, r))).collect();
+    reads.sort_by_key(|r| r.2.0); // a No first: what another account shares then goes up again in this same pass
+    // the server's forget is user-wide: while any account here still says yes, a No elsewhere (an alt account) forgets nothing, unless that account's own
+    // prices went up from here; a file WoW is half-way through writing (unparsed, changed in the last 2 minutes) may be that yes: no forget this pass
+    let any_yes = reads.iter().any(|r| r.2.0) || files.iter().any(|(p, t)| up::fresh(p) && lua::parse_file(t).is_err());
+    for (p, text, (yes, books, lads)) in reads {
         let file = format!("{}|", p.display());
+        if !yes && (up::consent(text, "prices") != Some(false) || any_yes && !dirs.load_state().price_marks.keys().any(|k| k.starts_with(&file))) { continue }
         // consent withdrawn (or never given): the server forgets this account's prices and ladders once per withdrawal, whether or not
         // this install kept marks (lost state.json, reinstall, moved folder, another install); "forgot|<src>" (the WoW account folder,
         // farms::src_of) marks it done and survives, a new Yes clears it. Every other mark goes, so other consenting books send again.
-        let mark = format!("forgot|{}", crate::farms::src_of(&p));
+        let mark = format!("forgot|{}", crate::farms::src_of(p));
         if !yes {
             if dirs.load_state().price_marks.contains_key(&mark) { continue }
             // both asked until both are done (a 403 counts as done); an error asks both again next pass
@@ -189,10 +189,11 @@ pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
             }
             continue;
         }
+        if crate::config::vetoed(&dirs.load(), "prices") { continue } // UI "Pause on this computer"
         if dirs.load_state().price_marks.contains_key(&mark) { let _ = dirs.update_state(|st| st.price_marks.remove(&mark)); }
         // F192: the other AH addons' prices of this WoW account (Auctionator, TSM's own accounting, Blackthornes), under the same consent at text 3,
         // tagged with their source; the days our own scans hold stay out (imports.rs), the server keeps own scans first as well
-        let others = if imports_ok(&text) { p.parent().map(|d| crate::imports::for_account(d, &books)).unwrap_or_default() } else { vec![] };
+        let others = if imports_ok(text) { p.parent().map(|d| crate::imports::for_account(d, &books)).unwrap_or_default() } else { vec![] };
         for (b, src) in books.iter().map(|b| (b, "scan")).chain(others.iter().map(|(s, b)| (b, *s))) {
             let key = if src == "scan" { format!("{file}{}|{}", b.realm, b.ah) } else { format!("{file}{}|{}|{src}", b.realm, b.ah) };
             if !send_book(api, dirs, &key, b, src, now) { return }

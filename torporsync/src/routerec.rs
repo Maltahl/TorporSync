@@ -114,7 +114,6 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 /// Send each consenting file's staged runs when they changed; forget on the server when consent was withdrawn (an explicit No),
 /// once per withdrawal. Errors are logged and tried again on the next pass.
 pub fn post_routes(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "routes") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = up::read_sv(&p) else { continue };
         let Some((yes, runs)) = read(&text) else { continue };
@@ -130,6 +129,7 @@ pub fn post_routes(api: &Api, dirs: &Dirs, wow: &Path) {
             }
             continue;
         }
+        if crate::config::vetoed(&dirs.load(), "routes") { continue } // UI "Pause on this computer": a No above still counts
         if dirs.load_state().route_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.route_sent.remove(&mark)); }
         if runs.is_empty() { continue } // consent on, nothing finished (or no guild): nothing to send, nothing to forget
         let body = json!({ "src": src, "consent": true, "v": 1, "runs": runs });

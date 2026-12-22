@@ -774,7 +774,11 @@ fn trail_needs_upload_consent_and_turning_it_off_deletes_the_upload() {
     torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
     torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
     assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail").count(), 0, "off by default: no upload");
-    assert_eq!(m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count(), 1, "an old upload this install never tracked is deleted too, once");
+    assert_eq!(m.log.lock().unwrap().len(), 0, "never asked is no No: another computer of this member may upload it");
+    // an explicit No deletes once, also what this install never tracked
+    fs::write(&f, &no).unwrap();
+    for _ in 0..2 { torporsync::trail::post_trail(&api, &d, t.path(), &mut st); }
+    assert_eq!(m.log.lock().unwrap().iter().map(|r| r.1.clone()).collect::<Vec<_>>(), ["/api/sync/trail/forget"]);
     // ticked: uploads
     fs::write(&f, &yes).unwrap();
     torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
@@ -855,8 +859,8 @@ fn trail_never_deletes_when_the_newest_file_could_not_be_read() {
 fn trail_forget_403_is_not_asked_again_after_a_restart() {
     let m = mock(|_| (403, json(r#"{"error":"not_yours"}"#)));
     let api = Api::new(&m.base, Some("tok".into()));
-    let never = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
-    let (t, d, _f) = trail_setup(&never);
+    let no = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["trail"] = true"#, r#"["trail"] = false"#);
+    let (t, d, _f) = trail_setup(&no);
     let mut st = torporsync::trail::TrailState::load(&d);
     torporsync::trail::post_trail(&api, &d, t.path(), &mut st);
     let mut st = torporsync::trail::TrailState::load(&d); // restart: denied is not saved, the marker is
@@ -884,11 +888,11 @@ fn trail_consent_tie_means_no() {
     let m = mock(|_| (200, json(r#"{"stored":1,"deleted":0}"#)));
     let api = Api::new(&m.base, Some("tok".into()));
     let yes = trail_sv(&[("Ann-Realm", 1, 1)]);
-    let never = yes.replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
+    let no = yes.replace(r#"["trail"] = true"#, r#"["trail"] = false"#);
     let (t, d, f) = trail_setup(&yes);
     let old = t.path().join("WTF/Account/OLD/SavedVariables");
     fs::create_dir_all(&old).unwrap();
-    fs::write(old.join("TorporSim.lua"), &never).unwrap();
+    fs::write(old.join("TorporSim.lua"), &no).unwrap();
     let when = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
     for p in [f.clone(), old.join("TorporSim.lua")] { fs::File::options().write(true).open(p).unwrap().set_modified(when).unwrap(); }
     let mut st = torporsync::trail::TrailState::load(&d);
@@ -1004,8 +1008,8 @@ fn trail_forget_404_waits_for_a_restart_and_429_is_logged_once() {
     static CODE: AtomicU16 = AtomicU16::new(404);
     let m = mock(|r| if r.1 == "/api/sync/trail/forget" { (CODE.load(Ordering::SeqCst), json("{}")) } else { (200, json(r#"{"stored":1}"#)) });
     let api = Api::new(&m.base, Some("tok".into()));
-    let never = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["comms"] = { ["consent"] = { ["trail"] = true } }, "#, "");
-    let (t, d, _f) = trail_setup(&never);
+    let no = trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["trail"] = true"#, r#"["trail"] = false"#);
+    let (t, d, _f) = trail_setup(&no);
     let forgets = || m.log.lock().unwrap().iter().filter(|r| r.1 == "/api/sync/trail/forget").count();
     let mut st = torporsync::trail::TrailState::load(&d);
     for _ in 0..3 { torporsync::trail::post_trail(&api, &d, t.path(), &mut st); }
@@ -1564,4 +1568,186 @@ fn a_setting_changed_during_the_guild_download_stays() {
     fs::create_dir_all(&ad).unwrap();
     assert!(down::sync_guild(&Api::new(&m.base, Some("t".into())), &d, &ad, &[]).unwrap());
     assert_eq!((d.load().upload_veto, d.load().guild_build), (vec!["prices".to_string()], Some("b1".to_string())));
+}
+
+// ---------------------------------------------------------------- 0.6.5, review round 1
+
+/// "METHOD /path" (no query) of every call since the last look
+fn calls(m: &Mock) -> Vec<String> { m.log.lock().unwrap().drain(..).map(|r| format!("{} {}", r.0, r.1.split('?').next().unwrap())).collect() }
+
+/// A TorporSim.lua that shares something under every kind whose delete covers the whole login; the answer to `kind` is `v`, to the others Yes
+fn shares(kind: &str, v: &str, who: &str) -> Vec<u8> {
+    let now = unix_now();
+    let answers: String = ["prices", "lfg", "ratings", "errors", "goldboard", "emotestats", "pvplists", "bankchar", "farms", "routes"].iter().map(|k| format!(r#"["{k}"] = {}, "#, if *k == kind { v } else { "true" })).collect();
+    format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ {answers} }}, ["ver"] = {{ ["prices"] = 2 }} }},
+      ["ph"] = {{ ["ah"] = {{ ["PvP-Horde"] = {{ [1] = {{ ["r"] = "{},2s,32,5,0;" }} }} }} }},
+      ["lfg"] = {{ ["live"] = {{ ["n"] = "{who}", ["d"] = "The Deadmines", ["r"] = "tank", ["need"] = {{ "healer" }}, ["at"] = {now} }} }},
+      ["ledger"] = {{ ["days"] = {{ ["{who}-PvP"] = {{ [{}] = {{ ["auction"] = 5000 }} }} }} }},
+      ["emoteStats"] = {{ ["{who}-PvP"] = {{ ["sent"] = {{ ["wave"] = 3 }}, ["seen"] = {{ }} }} }},
+      ["farmLoot"] = {{ ["Defias Thug"] = {{ ["k"] = 20, ["c"] = 400, ["i"] = {{ [2589] = 7 }} }} }},
+      ["bankshare"] = {{ ["Aggro Guild-EUPvP"] = {{ ["guild"] = "Aggro Guild", ["me"] = "{who}", ["money"] = 500, ["moneyT"] = 20, ["moneyMine"] = true }} }} }}"#, b36(now - 60), now / 86400).into_bytes()
+}
+
+// I6: two WoW accounts on one computer shared; then one says No. Up to 0.6.4 that No did nothing while the other account said Yes. The guild server's delete
+// covers the whole login, so what the other account shares goes up again in the same pass
+#[test]
+fn a_no_in_one_account_removes_what_it_shared_and_the_other_accounts_goes_up_again() {
+    let m = mock(|_| (200, json(r#"{"stored":1}"#)));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut wrong = vec![];
+    for (kind, path, deletes) in [("goldboard", "/api/sync/boards", 1), ("emotestats", "/api/sync/boards", 1), ("prices", "/api/sync/prices", 2), ("lfg", "/api/sync/lfg", 1), ("bankchar", "/api/sync/guildbank", 1)] {
+        let post = FORGETS.iter().find(|f| f.0 == kind).unwrap().1;
+        let (t, d) = accounts(&[("A", &shares(kind, "true", "Ann Stone")), ("B", &shares(kind, "true", "Bo Vale"))]);
+        post(&api, &d, t.path());
+        let first = calls(&m).iter().filter(|c| **c == format!("POST {path}")).count();
+        put(t.path(), "B", &shares(kind, "false", "Bo Vale"));
+        post(&api, &d, t.path());
+        let second = calls(&m);
+        let at = |c: &str| second.iter().position(|x| *x == format!("{c} {path}"));
+        let ok = first >= 2 && second.iter().filter(|c| c.starts_with("DELETE")).count() == deletes && at("DELETE").is_some() && at("DELETE") < at("POST");
+        post(&api, &d, t.path());
+        let third: Vec<_> = calls(&m).into_iter().filter(|c| c.starts_with("DELETE") || kind != "bankchar").collect(); // (this test's bank uploader forgets what it sent)
+        if !ok || !third.is_empty() { wrong.push(format!("{kind}: first {first}, then {second:?}, then {third:?}")) }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ... the same for the duel log, which sits in each character's own file
+#[test]
+fn a_no_in_one_account_takes_its_duels_off_the_ladder() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let (t, d) = accounts(&[]);
+    let now = unix_now();
+    let set = |acct: &str, name: &str, v: &str| {
+        put(t.path(), acct, format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["pvpladder"] = {v} }} }} }}"#).as_bytes());
+        let c = t.path().join("WTF/Account").join(acct).join("Realm").join(name.replace(' ', "-")).join("SavedVariables");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("TorporSim.lua"), format!(r#"TorporSimCharDB = {{ ["pvpLadder"] = {{ ["log"] = {{ {{ ["t"] = {now}, ["w"] = "{name}", ["l"] = "Cy Holt", ["lw"] = 60, ["ll"] = 60 }} }} }} }}"#)).unwrap();
+    };
+    set("A", "Ann Stone", "true");
+    set("B", "Bo Vale", "true");
+    torporsync::duels::post_duels(&api, &d, t.path());
+    assert_eq!(calls(&m), ["POST /api/sync/duels"; 2]);
+    set("B", "Bo Vale", "false");
+    torporsync::duels::post_duels(&api, &d, t.path());
+    assert_eq!(calls(&m), ["DELETE /api/sync/duels", "POST /api/sync/duels"], "gone, and Ann's again");
+    torporsync::duels::post_duels(&api, &d, t.path());
+    assert!(calls(&m).is_empty());
+}
+
+// ... and where all accounts go up as one set: a Yes with nothing of its own to send replaces nothing, so the No has to delete
+#[test]
+fn a_no_deletes_when_the_account_that_says_yes_has_nothing_to_replace_it() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let ratings = |v: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = {v} }} }}, ["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{
+        ["x"] = {{ ["nm"] = "Dax Holt", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now} }} }} }} }}"#);
+    let errors = |v: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["errors"] = {v} }} }}, ["errorUpload"] = {{ ["v"] = 1, ["errors"] = {{
+        {{ ["msg"] = "AH.lua:1: nil", ["ver"] = "4.28.3", ["count"] = 1, ["last"] = {now} }} }} }} }}"#);
+    for (kind, post, sv) in [("ratings", torporsync::ratings::post_ratings as Post, &ratings as &dyn Fn(&str) -> String), ("errors", torporsync::errors::post_errors as Post, &errors)] {
+        let quiet = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["{kind}"] = true }} }} }}"#);
+        let (t, d) = accounts(&[("A", sv("true").as_bytes()), ("B", quiet.as_bytes())]);
+        post(&api, &d, t.path());
+        assert_eq!(calls(&m), [format!("POST /api/sync/{kind}")]);
+        put(t.path(), "A", sv("false").as_bytes());
+        for _ in 0..2 { post(&api, &d, t.path()) }
+        assert_eq!(calls(&m), [format!("DELETE /api/sync/{kind}")]);
+        put(t.path(), "A", sv("true").as_bytes());
+        post(&api, &d, t.path());
+        assert_eq!(calls(&m), [format!("POST /api/sync/{kind}")], "a new Yes shares again");
+    }
+}
+
+// P19: "Pause on this computer" stops uploads, not a No
+#[test]
+fn a_no_counts_while_the_kind_is_paused() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let pause = |d: &Dirs| d.save(&torporsync::config::Config { upload_veto: torporsync::config::UPLOAD_KINDS.iter().map(|k| k.to_string()).collect(), ..Default::default() }).unwrap();
+    let mut wrong = vec![];
+    for (kind, post, _) in FORGETS {
+        for (v, want) in [("true", 0), ("false", if kind == "prices" { 2 } else { 1 })] {
+            let sv = if kind == "pvpladder" { format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["pvpladder"] = {v} }} }} }}"#).into_bytes() } else { shares(kind, v, "Ann Stone") };
+            let (t, d) = accounts(&[("A", &sv)]);
+            pause(&d);
+            post(&api, &d, t.path());
+            let l = calls(&m);
+            if l.len() != want || l.iter().any(|c| !c.starts_with("DELETE")) { wrong.push(format!("{kind} = {v}: {l:?}")) }
+        }
+    }
+    for (v, want) in [("true", 0), ("false", 1)] {
+        let (t, d, _) = trail_setup(&trail_sv(&[("Ann-Realm", 1, 1)]).replace(r#"["trail"] = true"#, &format!(r#"["trail"] = {v}"#)));
+        pause(&d);
+        for _ in 0..2 { torporsync::trail::post_trail(&api, &d, t.path(), &mut torporsync::trail::TrailState::load(&d)) }
+        let l = calls(&m);
+        if l.len() != want || l.iter().any(|c| c != "POST /api/sync/trail/forget") { wrong.push(format!("trail = {v}: {l:?}")) }
+    }
+    // /tsroll clear is a No as well
+    let (t, d) = accounts(&[("A", br#"TorporSimDB = { ["srForget"] = { { ["at"] = 1796990000 } } }"#)]);
+    pause(&d);
+    torporsync::softres::post_with(&api, &d, t.path(), &m.base);
+    let l = calls(&m);
+    if l.len() != 1 || !l[0].starts_with("DELETE") { wrong.push(format!("softres: {l:?}")) }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// I7: an empty TorporSim.lua, or only TorporSim.lua.bak, is a file the game is writing (or crashed on), not an account that shares nothing
+#[test]
+fn an_empty_or_missing_file_costs_nobody_their_ratings() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |who: &str, me: &str| format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = true }} }}, ["ratings"] = {{ ["me"] = "{me}", ["main"] = "{me}", ["r"] = {{
+        ["x"] = {{ ["nm"] = "{who}", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now} }} }} }} }}"#).into_bytes();
+    let (t, d) = accounts(&[("A", &sv("Dax Holt", "Ann Stone")), ("B", &sv("Fay Holt", "Bo Vale"))]);
+    let post = || { torporsync::ratings::post_ratings(&api, &d, t.path()); calls(&m).len() };
+    assert_eq!(post(), 1);
+    put(t.path(), "A", b"");
+    assert_eq!(post(), 0, "empty: B's half must not replace both");
+    let f = t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua");
+    fs::rename(&f, f.with_extension("lua.bak")).unwrap();
+    assert_eq!(post(), 0, "only the .bak: the new file is not written yet");
+    // ... nor is it the end of a No in the other account: two minutes later nobody is writing any more
+    put(t.path(), "B", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["ratings"] = false } } }"#);
+    assert_eq!(post(), 0);
+    fs::File::open(f.parent().unwrap()).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(300)).unwrap();
+    assert_eq!(post(), 1, "the No counts");
+    fs::remove_file(f.with_extension("lua.bak")).unwrap();
+    put(t.path(), "B", &sv("Fay Holt", "Bo Vale"));
+    assert_eq!(post(), 1, "account A is really gone: B's set alone");
+}
+
+// N8: a No that 0.6.3 or 0.6.4 carried out ("pvp-forgot|<account>") is not carried out again: another computer may share since
+#[test]
+fn an_old_pvp_forget_is_remembered() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let (t, d) = accounts(&[("A", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["pvplists"] = false } } }"#)]);
+    d.update_state(|st| { st.lfg_sent.insert("pvp-forgot|0123456789abcdef".into(), 1); }).unwrap();
+    torporsync::pvplists::post_pvplists(&api, &d, t.path());
+    assert!(calls(&m).is_empty());
+}
+
+// N9: linking again revokes the token this computer had, or the server counts it as a second computer for 30 days
+#[test]
+fn linking_again_revokes_the_old_token() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|r| match r.1.as_str() {
+        "/api/sync/link/start" => (200, json(r#"{"code":"ABCD-EFGH","poll":"p","expiresIn":30}"#)),
+        "/api/sync/link/poll" => (200, json(r#"{"token":"newtok"}"#)),
+        _ => (200, json("{}")),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let link = || run::link(&d, &Api::new(&m.base, None), |_| {}, Duration::from_millis(1)).unwrap();
+    link();
+    assert!(!calls(&m).iter().any(|c| c.starts_with("DELETE")), "nothing to revoke the first time");
+    d.token_set("oldtok").unwrap();
+    link();
+    let l = m.log.lock().unwrap();
+    let r = l.iter().find(|r| r.0 == "DELETE").expect("the old token is revoked");
+    assert_eq!((r.1.as_str(), r.2.as_deref()), ("/api/sync/link", Some("Bearer oldtok")));
+    assert_eq!(d.token_get().as_deref(), Some("newtok"));
 }

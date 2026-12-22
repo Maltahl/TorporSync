@@ -717,10 +717,9 @@ impl Ui {
             Ok(Some(tok)) => {
                 *l = None;
                 drop(l);
-                if let Err(e) = self.dirs.token_set(&tok) {
+                if let Err(e) = run::linked(&self.dirs, &self.dirs.api(), &tok) {
                     return json!({ "state": "error", "msg": self.scrub(&format!("Linked, but the token could not be saved: {e}")) });
                 }
-                self.dirs.log("linked");
                 self.maybe_start();
                 json!({ "state": "linked", "msg": "" })
             }

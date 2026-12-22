@@ -192,7 +192,7 @@ pub fn post(api: &Api, dirs: &Dirs, wow: &Path) -> Vec<String> {
 
 /// `post` against an explicit softres.it base URL (the tests point it at a mock).
 pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> {
-    if crate::config::vetoed(&dirs.load(), "softres") { return vec![]; } // UI "Pause on this computer"
+    let paused = crate::config::vetoed(&dirs.load(), "softres"); // UI "Pause on this computer": nothing goes up, /tsroll clear still counts
     let mut st = dirs.load_state();
     let mut changed = false;
     let (mut d_done, mut d_forg) = (vec![], vec![]); // what this round changed: merged under the state lock at the end (the shot/answer threads write state.json meanwhile)
@@ -200,7 +200,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
     for p in up::saved_variable_files(wow) {
         let Ok(text) = up::read_sv(&p) else { continue };
         let all = queued(&text);
-        for idx in todo(&st, &all) {
+        for idx in if paused { vec![] } else { todo(&st, &all) } {
             let q = &all[idx];
             let v = match fetch_raid(http(), base, &q.code) {
                 Ok(v) => v,

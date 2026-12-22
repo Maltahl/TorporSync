@@ -1,6 +1,7 @@
 //! Trail up-sync: TorporSimDB.chars["Name-Realm"].trail.chunks -> POST /api/sync/trail, only chunks that are new or whose `d` grew.
-//! Only with consent "trail" (TorporSimDB.comms.consent.trail == true, "Upload my trail", off by default); without it nothing goes up
-//! and a character with anything uploaded is deleted on the server (POST /api/sync/trail/forget).
+//! Only with consent "trail" (TorporSimDB.comms.consent.trail == true, "Upload my trail", off by default); without it nothing goes up. An explicit
+//! No (also while the kind is paused) deletes the character's trail on the server (POST /api/sync/trail/forget). Never asked is no No: that is the
+//! member's second computer, and up to 0.6.4 it deleted what the first one had uploaded.
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, path::Path};
@@ -85,9 +86,9 @@ fn events_of(file: &[(String, lua::Lv)]) -> Vec<(String, Vec<Value>)> {
     out
 }
 
-/// consent "trail" (Consent.lua: TorporSimDB.comms.consent.trail == true) in this file
-fn consented(file: &[(String, lua::Lv)]) -> bool {
-    file.iter().any(|(_, v)| matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("trail")), Some(lua::Lv::Bool(true))))
+/// The answer to "Upload my trail" in this file (Consent.lua: TorporSimDB.comms.consent.trail); None = never asked
+fn answer(file: &[(String, lua::Lv)]) -> Option<bool> {
+    file.iter().find_map(|(_, v)| match v.get("comms")?.get("consent")?.get("trail")? { lua::Lv::Bool(b) => Some(*b), _ => None })
 }
 /// the characters of this file's TorporSimDB.chars
 fn chars_of(file: &[(String, lua::Lv)]) -> Vec<String> {
@@ -126,7 +127,6 @@ fn scan(file: &[(String, lua::Lv)]) -> Option<Vec<Chunk>> {
 
 /// Upload new/grown chunks of all SavedVariables files. Errors are logged, never returned.
 pub fn post_trail(api: &Api, dirs: &Dirs, wow: &Path, st: &mut TrailState) {
-    if crate::config::vetoed(&dirs.load(), "trail") { return; } // UI "Pause on this computer"
     let mut by_char: Vec<(String, Vec<Item>)> = vec![];
     let mut events: Vec<(String, String, Vec<Value>)> = vec![];
     let mut alive = HashSet::new();
@@ -139,27 +139,28 @@ pub fn post_trail(api: &Api, dirs: &Dirs, wow: &Path, st: &mut TrailState) {
         let Some(file) = up::read_sv(&p).ok().and_then(|t| lua::parse_file(&t).ok()) else { complete = false; continue };
         let Some(found) = scan(&file) else { complete = false; continue };
         let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-        files.push((mtime, consented(&file), file, found));
+        files.push((mtime, answer(&file), file, found));
     }
     // a file not read (the game mid-write) may be the newest one for a character: no upload, no delete, no state change until all read
     if !complete { dirs.log("trail: a SavedVariables file could not be read (game still writing?), trail sync waits for the next run"); return }
-    let mut yes: HashMap<String, (Option<std::time::SystemTime>, bool)> = HashMap::new();
+    let mut yes: HashMap<String, (Option<std::time::SystemTime>, Option<bool>)> = HashMap::new();
     for (mtime, ok, file, _) in &files {
         for c in chars_of(file) {
             let e = yes.entry(c).or_insert((*mtime, *ok));
-            if *mtime > e.0 || (*mtime == e.0 && !*ok) { *e = (*mtime, *ok) } // a tie: "no" wins
+            let rank = |a: Option<bool>| match a { Some(false) => 2, None => 1, _ => 0 };
+            if *mtime > e.0 || (*mtime == e.0 && rank(*ok) > rank(e.1)) { *e = (*mtime, *ok) } // a tie: "no" wins
         }
     }
-    // "Upload my trail" off (Consent.lua "trail", off by default): nothing goes up, and the server deletes the character's trail once per
-    // withdrawal ("char|forgot" marks it done; ticking again clears it), whether or not this install remembers uploading it
+    // "Upload my trail" unticked (an explicit No): the server deletes the character's trail once per withdrawal ("char|forgot" marks it done;
+    // ticking again clears it), whether or not this install remembers uploading it
     let mut names: Vec<&String> = yes.keys().collect();
     names.sort();
     for c in names {
         let (pre, mark) = (format!("{c}|"), format!("{c}|forgot"));
-        if yes[c].1 { if st.sent.remove(&mark).is_some() { forgot = true } continue } // ticked again: a later untick deletes again
+        if yes[c].1 == Some(true) { if st.sent.remove(&mark).is_some() { forgot = true } continue } // ticked again: a later untick deletes again
         if st.sent.contains_key(&mark) { alive.insert(mark); continue }
         let keep = |st: &TrailState, alive: &mut HashSet<String>| alive.extend(st.sent.keys().filter(|k| k.starts_with(&pre)).cloned().collect::<Vec<_>>());
-        if st.denied.contains(c) { keep(st, &mut alive); continue } // kept: asked again after a restart
+        if yes[c].1.is_none() || st.denied.contains(c) { keep(st, &mut alive); continue } // kept: nobody said No here / asked again after a restart
         match api.trail_forget(c) {
             Ok(_) => { st.sent.retain(|k, _| !k.starts_with(&pre)); st.sent.insert(mark.clone(), 1); alive.insert(mark); forgot = true; dirs.log(&format!("trail: upload is off, the server deleted {c}'s trail")) }
             Err(e) => {
@@ -174,15 +175,16 @@ pub fn post_trail(api: &Api, dirs: &Dirs, wow: &Path, st: &mut TrailState) {
             }
         }
     }
+    if crate::config::vetoed(&dirs.load(), "trail") { if forgot { st.save(dirs) } return } // UI "Pause on this computer": nothing goes up
     for (_, _, file, found) in files {
         for (c, evs) in events_of(&file) {
-            if !yes.get(&c).is_some_and(|y| y.1) { continue }
+            if !yes.get(&c).is_some_and(|y| y.1 == Some(true)) { continue }
             let key = format!("{c}|events");
             alive.insert(key.clone());
             if !st.denied.contains(&c) { events.push((c, key, evs)) }
         }
         for (c, s, m, len, j) in found {
-            if !yes.get(&c).is_some_and(|y| y.1) { continue }
+            if !yes.get(&c).is_some_and(|y| y.1 == Some(true)) { continue }
             let key = format!("{c}|{s}|{m}");
             alive.insert(key.clone());
             if st.denied.contains(&c) || st.sent.get(&key).is_some_and(|&n| n >= len) { continue }

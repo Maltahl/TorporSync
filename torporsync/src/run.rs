@@ -403,6 +403,16 @@ pub fn answer_loop(api: &Api, dirs: &Dirs, wow: &Path, wait: u64) {
     }
 }
 
+/// Save the token of a new link and revoke the one this computer had: a token left alive would count as another computer for 30 days, and what it sent
+/// (ratings, PvP lists) would stay beside what this one sends.
+pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
+    let old = dirs.token_get().filter(|o| o != token);
+    dirs.token_set(token)?;
+    if let Some(e) = old.and_then(|o| Api::new(base, Some(o)).unlink().err()) { dirs.log(&format!("the old link could not be revoked: {e}")) }
+    dirs.log("linked");
+    Ok(())
+}
+
 /// Device-code link: show the code, open the site, poll until a token arrives. `open` shows the URL (the browser in the CLI).
 pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> Result<()> {
     let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "this computer".into());
@@ -413,8 +423,7 @@ pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> 
     let end = Instant::now() + Duration::from_secs(s.expires_in);
     while Instant::now() < end {
         if let Some(t) = api::retry(&api::backoff()[..2], || api.link_poll(&s.poll))? {
-            dirs.token_set(&t)?;
-            dirs.log("linked");
+            linked(dirs, &api.base, &t)?;
             println!("Linked.");
             return Ok(());
         }

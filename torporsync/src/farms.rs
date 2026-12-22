@@ -101,7 +101,6 @@ pub fn src_of(p: &Path) -> String {
 }
 /// Send each consenting file's snapshot when it changed; forget on the server when consent was withdrawn after sharing. Errors are logged.
 pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "farms") { return; } // UI "Pause on this computer"
     for p in up::saved_variable_files(wow) {
         let Ok(text) = up::read_sv(&p) else { continue };
         let Some((yes, mobs)) = read(&text) else { continue };
@@ -119,6 +118,7 @@ pub fn post_farms(api: &Api, dirs: &Dirs, wow: &Path) {
             }
             continue;
         }
+        if crate::config::vetoed(&dirs.load(), "farms") { continue } // UI "Pause on this computer": a No above still counts
         if dirs.load_state().farm_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.farm_sent.remove(&mark)); }
         let body = json!({ "src": src, "mobs": mobs, "runs": read_runs(&text) });
         let h = up::hash(&body.to_string());

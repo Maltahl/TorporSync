@@ -40,7 +40,6 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 }
 
 pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "errors") { return } // UI "Pause on this computer"
     let files = up::account_files(wow);
     let (mut yes, mut all) = (false, vec![]);
     for (y, errs) in files.iter().filter_map(|(_, t)| read(t)) {
@@ -48,8 +47,11 @@ pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
         all.extend(errs);
     }
     let done = |key: &str, val: u64| { let _ = dirs.update_state(|st| { st.route_sent.remove(SENT); st.route_sent.remove(FORGOT); st.route_sent.insert(key.into(), val); }); };
-    if !yes {
-        if dirs.load_state().route_sent.contains_key(FORGOT) || !up::withdrawn(&files, "errors") { return }
+    let sent = dirs.load_state().route_sent;
+    // an account says No after its reports went up, and the one that says Yes has none that would replace them
+    let left = yes && all.is_empty() && sent.contains_key(SENT) && files.iter().any(|(_, t)| up::consent(t, "errors") == Some(false));
+    if !yes || left {
+        if !left && (sent.contains_key(FORGOT) || !up::withdrawn(&files, "errors")) { return }
         match api.errors_forget() {
             Ok(_) => done(FORGOT, 1),
             Err(e) if e.to_string().contains("HTTP 403") => done(FORGOT, 1),
@@ -57,6 +59,7 @@ pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
         }
         return;
     }
+    if crate::config::vetoed(&dirs.load(), "errors") { return } // UI "Pause on this computer"
     all.sort_by_key(|e| std::cmp::Reverse(e["last"].as_i64()));
     all.truncate(MAX_ERRORS);
     if all.is_empty() { return } // nothing staged: what the server has stays until its TTL

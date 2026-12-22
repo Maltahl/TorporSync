@@ -64,22 +64,23 @@ fn char_of(p: &Path) -> Option<String> {
 
 /// Up-sync (or forget on withdrawal) across the WoW account folders.
 pub fn post_duels(api: &Api, dirs: &Dirs, wow: &Path) {
-    if crate::config::vetoed(&dirs.load(), "pvpladder") { return; } // UI "Pause on this computer"
     let files: Vec<(std::path::PathBuf, String)> = up::saved_variable_files(wow).into_iter().filter_map(|p| { let t = up::read_sv(&p).ok()?; Some((p, t)) }).collect();
     let verdict = |acct: &Path| files.iter().filter(|(p, _)| account_dir(p) == Some(acct)).filter_map(|(_, t)| up::consent(t, "pvpladder")).next_back();
     let accts: Vec<&Path> = { let mut a: Vec<&Path> = files.iter().filter_map(|(p, _)| account_dir(p)).collect(); a.sort(); a.dedup(); a };
     let any_yes = accts.iter().any(|a| verdict(a) == Some(true));
     let mark = "duels-forgot".to_string();
-    if !any_yes {
-        if !dirs.load_state().lfg_sent.contains_key(&mark) && up::withdrawn(&up::account_files(wow), "pvpladder") {
-            match api.duels_forget() {
-                Ok(_) => { dirs.log("duels: sharing is off, the guild server removed your duel lines"); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }
-                Err(e) if e.to_string().contains("HTTP 403") => { dirs.log(&format!("duels forget: {e} (not asked again)")); let _ = dirs.update_state(|st| { st.lfg_sent.insert(mark.clone(), 1); }); }
-                Err(e) => dirs.log(&format!("duels forget: {e}")),
-            }
+    let sent = dirs.load_state().lfg_sent;
+    // an account that says No after its duels went up from here: the forget covers the whole login, the accounts that say Yes send theirs again below
+    let left = accts.iter().any(|a| verdict(a) == Some(false) && sent.keys().any(|k| k.strip_prefix("duels|").is_some_and(|f| Path::new(f).starts_with(a))));
+    if left || !any_yes && !sent.contains_key(&mark) && up::withdrawn(&up::account_files(wow), "pvpladder") {
+        let done = |why: &str| { dirs.log(why); let _ = dirs.update_state(|st| { st.lfg_sent.retain(|k, _| !k.starts_with("duels|")); st.lfg_sent.insert(mark.clone(), 1); }); };
+        match api.duels_forget() {
+            Ok(_) => done("duels: sharing is off, the guild server removed your duel lines"),
+            Err(e) if e.to_string().contains("HTTP 403") => done(&format!("duels forget: {e} (not asked again)")),
+            Err(e) => dirs.log(&format!("duels forget: {e}")),
         }
-        return;
     }
+    if !any_yes || crate::config::vetoed(&dirs.load(), "pvpladder") { return } // UI "Pause on this computer"
     if dirs.load_state().lfg_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.lfg_sent.remove(&mark)); }
     for (p, text) in &files {
         let (Some(acct), Some(ch)) = (account_dir(p), char_of(p)) else { continue };
