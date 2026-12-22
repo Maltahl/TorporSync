@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, path::PathBuf};
 use torporsync::{api::Api, backup, config::Dirs, discover, inbox, run::{self, Step}};
 
 #[derive(Parser)]
@@ -121,7 +121,7 @@ fn guided(dirs: &Dirs, arg: &Option<PathBuf>) -> Result<()> {
             }
             Step::Link => {
                 println!("Your web browser opens now. Log in to aggro.torpor.dk if it asks, and press Confirm. This window waits for you.");
-                run::link(dirs, &Api::new(&dirs.api(), None), run::open_browser, Duration::from_secs(2))?;
+                run::link(dirs, &Api::new(&dirs.api(), None), run::open_browser, run::LINK_POLL)?;
                 println!("Linked!");
             }
             Step::Run => {
@@ -155,7 +155,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
-        Cmd::Link => run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, Duration::from_secs(2)),
+        Cmd::Link => run::link(&dirs, &Api::new(&dirs.api(), None), run::open_browser, run::LINK_POLL),
         Cmd::Ui { no_browser, headless_check, shortcut } => {
             if shortcut {
                 println!("Shortcut made: {}", torporsync::shortcut::create()?.display());

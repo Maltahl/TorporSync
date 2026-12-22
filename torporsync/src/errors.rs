@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub const MAX_ERRORS: usize = 20; // Diagnostics.lua UPLOAD_MAX
 const MAX_TEXT: usize = 800;
-const SENT: &str = "errors|all"; // state.route_sent keys: the hash of what went up / the withdrawal was passed on
+const SENT: &str = "errors|all"; // state.route_sent keys: the hash of what went up ("errors|<path>": this file has reports in it) / the withdrawal was passed on
 const FORGOT: &str = "errors|forgot";
 
 fn text(v: Option<&lua::Lv>, max: usize) -> Option<String> {
@@ -41,25 +41,27 @@ pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
 
 pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
     let files = up::account_files(wow);
-    let (mut yes, mut all) = (false, vec![]);
-    for (y, errs) in files.iter().filter_map(|(_, t)| read(t)) {
+    let (mut yes, mut all, mut parts) = (false, vec![], vec![]);
+    for (p, (y, errs)) in files.iter().filter_map(|(p, t)| Some((p, read(t)?))) {
         yes |= y;
+        if !errs.is_empty() { parts.push((format!("errors|{}", p.display()), 1)) }
         all.extend(errs);
     }
-    let done = |key: &str, val: u64| { let _ = dirs.update_state(|st| { st.route_sent.remove(SENT); st.route_sent.remove(FORGOT); st.route_sent.insert(key.into(), val); }); };
+    let done = |key: &str, val: u64, parts: Vec<(String, u64)>| { let _ = dirs.update_state(|st| { st.route_sent.retain(|k, _| !k.starts_with("errors|")); st.route_sent.extend(parts); st.route_sent.insert(key.into(), val); }); };
     let sent = dirs.load_state().route_sent;
-    // an account says No after its reports went up, and the one that says Yes has none that would replace them
-    let left = yes && all.is_empty() && sent.contains_key(SENT) && files.iter().any(|(_, t)| up::consent(t, "errors") == Some(false));
+    let paused = crate::config::vetoed(&dirs.load(), "errors"); // UI "Pause on this computer": nothing goes up, a No still counts
+    // an account says No after its reports went up, and no new ones will replace them: the one that says Yes has none, or the kind is paused
+    let left = yes && (all.is_empty() && sent.contains_key(SENT) && files.iter().any(|(_, t)| up::consent(t, "errors") == Some(false)) || paused && up::left_in_set(&files, "errors", &sent, "errors|"));
     if !yes || left {
         if !left && (sent.contains_key(FORGOT) || !up::withdrawn(&files, "errors")) { return }
         match api.errors_forget() {
-            Ok(_) => done(FORGOT, 1),
-            Err(e) if e.to_string().contains("HTTP 403") => done(FORGOT, 1),
+            Ok(_) => done(FORGOT, 1, vec![]),
+            Err(e) if e.to_string().contains("HTTP 403") => done(FORGOT, 1, vec![]),
             Err(e) => dirs.log(&format!("error reports forget: {e}")),
         }
         return;
     }
-    if crate::config::vetoed(&dirs.load(), "errors") { return } // UI "Pause on this computer"
+    if paused { return }
     all.sort_by_key(|e| std::cmp::Reverse(e["last"].as_i64()));
     all.truncate(MAX_ERRORS);
     if all.is_empty() { return } // nothing staged: what the server has stays until its TTL
@@ -67,7 +69,7 @@ pub fn post_errors(api: &Api, dirs: &Dirs, wow: &Path) {
     let h = up::hash(&body.to_string());
     if dirs.load_state().route_sent.get(SENT) == Some(&h) { return }
     match api.errors(&body) {
-        Ok(_) => done(SENT, h),
+        Ok(_) => done(SENT, h, parts),
         Err(e) => dirs.log(&format!("error reports: {e}")),
     }
 }

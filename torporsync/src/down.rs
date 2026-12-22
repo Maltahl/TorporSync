@@ -104,7 +104,7 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
             if let Some(t) = &old_sync {
                 let _ = fs::write(target.join("Sync.lua"), t);
             }
-            return Err(e).with_context(|| format!("install {f}"));
+            bail!("{f} could not be replaced, close the game if it is open: {e}");
         }
     }
     // what 0.3.0/0.4.0 nested inside TorporSim_Guild (also in its backup) is dead weight WoW never loads

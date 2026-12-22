@@ -1,7 +1,7 @@
 // TorporSync window in headless Chromium (global playwright-core, never in a package file). Opt-in: TS_UI_BROWSER=1.
 // Starts `target/debug/torporsync ui --no-browser` against a tiny mock site and a fake WoW folder, then for every screen at 1280 and
 // 360 px: no console errors, no horizontal scroll at 360, every interactive element reachable by Tab with a visible focus outline,
-// rendered text contrast >= 4.5:1. Flows: pick a folder, a bad path, link, Sync now, log filter, a pause switch.
+// rendered text contrast >= 4.5:1. Flows: pick a folder, a bad path, link (cancelled, then with a busy site), Sync now, log filter, a pause switch.
 // Screenshots go to $EVIDENCE_DIR (default ~/.cache/claude-tmp/ui-shots/4.26-tsui).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -37,14 +37,14 @@ function zip(name, text) {
 }
 
 function mockSite() {
-  let polls = 0;
+  const polls = []; // when the page asked "linked yet?"
   const srv = createServer((req, res) => {
     const send = (code, body, type = "application/json") => { res.writeHead(code, { "content-type": type }); res.end(body); };
     req.resume();
     req.on("end", () => {
       const u = req.url.split("?")[0];
       if (u === "/api/sync/link/start") return send(200, JSON.stringify({ code: "AB-CD", poll: "pp", expiresIn: 600 }));
-      if (u === "/api/sync/link/poll") return ++polls < 2 ? send(202, "{}") : send(200, JSON.stringify({ token: "tsy_browsertoken1234" }));
+      if (u === "/api/sync/link/poll") return polls.push(Date.now()) < 2 ? send(429, JSON.stringify({ error: "rate_limited", message: "Too many writes: wait a minute" })) : send(200, JSON.stringify({ token: "tsy_browsertoken1234" }));
       if (u === "/api/addon/guild/version") return send(200, JSON.stringify({ build: "b1", version: "4.26.0" }));
       if (u === "/api/addon/guild.zip") return send(200, zip("TorporSim_Guild/TorporSim_Guild.toc", "## Title: g\n"), "application/zip");
       if (u === "/api/import") return send(200, "{}");
@@ -52,7 +52,7 @@ function mockSite() {
       return send(404, "{}");
     });
   });
-  return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ srv, base: `http://127.0.0.1:${srv.address().port}` })));
+  return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ srv, polls, base: `http://127.0.0.1:${srv.address().port}` })));
 }
 
 function fakeWow(root, flavourParent) {
@@ -98,7 +98,7 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
   const home = join(tmp, "home");
   mkdirSync(home, { recursive: true });
   const wowA = fakeWow(tmp, join(tmp, "wp/drive_c/Program Files (x86)")), wowB = fakeWow(tmp, join(home, ".wine/drive_c/Program Files"));
-  const { srv, base } = await mockSite();
+  const { srv, polls, base } = await mockSite();
   const env = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, ".local/share"), XDG_CONFIG_HOME: join(home, ".config"), WINEPREFIX: join(tmp, "wp"),
     TORPORSYNC_HOME: join(tmp, "ts"), TORPORSYNC_API: base, TORPORSYNC_NO_KEYRING: "1", PATH: process.env.PATH };
   const child = spawn(BIN, ["ui", "--no-browser"], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -177,11 +177,26 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     await page.keyboard.press("Escape");
     assert.equal(await page.isHidden("#browser"), true, "Esc closes the folder browser");
 
-    // link: the mock confirms on the 2nd poll (the page polls every 2 s)
-    await page.evaluate(() => { location.hash = "#/account"; });
+    // link, cancelled: the Account page opened again does not go on with it
+    const go = (s) => page.evaluate((h) => { location.hash = "#/" + h; }, s);
+    await go("account");
     await page.click("text=Link this computer");
     await page.waitForSelector("text=Waiting for you to press Confirm");
+    await page.click("text=Cancel");
+    await go("status");
+    await page.waitForSelector(".steps");
+    await go("account");
+    await page.waitForSelector("text=Link this computer");
+    await page.waitForTimeout(500);
+    assert.ok(!/Waiting for you/.test(await page.textContent("main")), "Cancel stopped it");
+    assert.equal(polls.length, 0);
+    // link: the site is busy on the 1st poll and says yes on the 2nd (the page polls every 4 s)
+    await page.click("text=Link this computer");
+    await page.waitForSelector("text=Still waiting", { timeout: 15000 });
+    assert.match(await page.textContent("main"), /Waiting for you to press Confirm.*Still waiting, TorporSync asks again in a moment\. Last try: HTTP 429: Too many writes: wait a minute/s);
+    await page.screenshot({ path: join(OUT, "flow-link-busy.png") });
     await page.waitForSelector("text=Token", { timeout: 15000 });
+    assert.ok(polls[1] - polls[0] > 3500, `${polls[1] - polls[0]} ms between two polls`);
     assert.match(await page.textContent("main"), /\.\.\.1234/);
     assert.ok(!(await page.content()).includes("tsy_browsertoken1234"), "the token never reaches the page");
 
@@ -190,6 +205,7 @@ test("torporsync window in chromium", { skip: !PW || !CHROME || !existsSync(BIN)
     await page.waitForSelector(".state");
     await page.click("#sync");
     await page.waitForFunction(() => /Last upload/.test(document.querySelector("main")?.textContent || "") && /\d+ sent/.test(document.querySelector("main")?.textContent || ""), null, { timeout: 30000 });
+    await page.waitForFunction(() => document.querySelector("#sync").textContent === "Sync now"); // then the page is drawn once more: not while the log filter below is typed
     await page.screenshot({ path: join(OUT, "flow-sync-done.png") });
 
     // log filter

@@ -202,8 +202,9 @@ pub fn other_flavour(p: &Path) -> bool {
 }
 
 /// A folder is "the flavour folder" when it has Interface/AddOns; accepts the flavour folder itself or the WoW root above it, never another game version's.
+/// The `_forever_` inside comes first: the root can have an Interface/AddOns of its own from old times, where no game looks any more.
 pub fn resolve(p: &Path) -> Option<PathBuf> {
-    [p.to_path_buf(), p.join("_forever_")].into_iter().find(|c| !other_flavour(c) && c.join("Interface").join("AddOns").is_dir())
+    [p.join("_forever_"), p.to_path_buf()].into_iter().find(|c| !other_flavour(c) && c.join("Interface").join("AddOns").is_dir())
 }
 
 pub fn find(os: Os, env: &Env) -> Option<PathBuf> {
@@ -325,6 +326,18 @@ mod tests {
         // --wow override: root or flavour folder both resolve
         assert_eq!(resolve(&r.join("PF/World of Warcraft")), resolve(&r.join("PF/World of Warcraft/_forever_")));
         assert!(resolve(&r.join("nowhere")).is_none());
+    }
+
+    #[test]
+    fn the_forever_folder_wins_over_addons_left_beside_it() {
+        // the game kept Interface/AddOns in the World of Warcraft folder itself until 2018, and an addon manager can leave one there
+        let t = tempfile::tempdir().unwrap();
+        let f = tree(t.path(), "World of Warcraft");
+        let root = f.parent().unwrap();
+        for d in ["Interface/AddOns/Old", "_retail_/Interface/AddOns", "_classic_era_/Interface/AddOns", "_ptr_/Interface/AddOns"] { fs::create_dir_all(root.join(d)).unwrap() }
+        assert_eq!((resolve(root), resolve(&f), validate(root, None).0), (Some(f.clone()), Some(f.clone()), Some(f.clone())));
+        assert_eq!(find(Os::Linux, &Env { saved: Some(root.into()), ..Default::default() }), Some(f.clone()), "the folder 0.6.4 saved then");
+        for d in ["_retail_", "_classic_era_", "_ptr_"] { assert_eq!(resolve(&root.join(d)), None, "{d}") }
     }
 
     #[test]

@@ -497,6 +497,7 @@ impl Ui {
 
     fn api(self: &Arc<Self>, req: &Req, csrf: &str) -> Result<Resp, Resp> {
         let bad = |m: &str| Resp::err(400, m);
+        let unsaved = |e: anyhow::Error| Resp::err(500, &format!("The setting could not be saved: {e}"));
         let (m, p) = (req.method.as_str(), req.path.as_str());
         Ok(match (m, p) {
             ("GET", "/api/session") => Resp::ok(json!({ "csrf": csrf, "version": env!("CARGO_PKG_VERSION") })),
@@ -536,7 +537,7 @@ impl Ui {
                 let (f, problems) = discover::validate(Path::new(&path), self.cfg().guild_build.as_deref());
                 let has_error = problems.iter().any(|p| p.level == "error");
                 if let (Some(f), false) = (&f, has_error) {
-                    self.dirs.update_config(|c| c.wow = Some(f.clone())).map_err(|e| Resp::err(500, &e.to_string()))?;
+                    self.dirs.update_config(|c| c.wow = Some(f.clone())).map_err(unsaved)?;
                     if let Err(e) = crate::inbox::install(&run::addons(f)) {
                         self.dirs.log(&format!("inbox addons: {e}"));
                     }
@@ -549,13 +550,17 @@ impl Ui {
             ("POST", "/api/link/start") => {
                 let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "this computer".into());
                 let api = self.site_api();
-                let s = api.link_start(&host).map_err(|e| Resp::err(502, &format!("Could not reach the site: {e}")))?;
+                let s = api.link_start(&host).map_err(|e| Resp::err(502, &self.scrub(&format!("The link could not be started: {e}"))))?;
                 let url = format!("{}/#/me?link={}", api.base, s.code);
                 *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkState { poll: s.poll, expires: self.now() + s.expires_in, code: s.code.clone(), url: url.clone() });
                 (self.hooks.open_url)(&url);
                 Resp::ok(json!({ "url": url, "code": s.code }))
             }
             ("GET", "/api/link/poll") => Resp::ok(self.link_poll()),
+            ("POST", "/api/link/cancel") => {
+                self.link.lock().unwrap_or_else(|e| e.into_inner()).take(); // or the Account page would go on with it when it is opened again
+                Resp::ok(json!({ "ok": true }))
+            }
             ("POST", "/api/unlink") => {
                 let revoked = self.dirs.token_get().is_none_or(|_| self.site_api().unlink().is_ok());
                 self.dirs.token_clear();
@@ -574,7 +579,7 @@ impl Ui {
                         self.dirs.token_clear();
                         self.restart_needed.store(self.started.load(Ordering::SeqCst), Ordering::SeqCst);
                     }
-                    self.dirs.update_config(|c| c.api = Some(api.clone())).map_err(|e| Resp::err(500, &e.to_string()))?;
+                    self.dirs.update_config(|c| c.api = Some(api.clone())).map_err(unsaved)?;
                 }
                 Resp::ok(json!({ "ok": true, "site": api }))
             }
@@ -588,7 +593,7 @@ impl Ui {
                     if on {
                         c.upload_veto.push(kind);
                     }
-                }).map_err(|e| Resp::err(500, &e.to_string()))?;
+                }).map_err(unsaved)?;
                 Resp::ok(json!({ "ok": true, "veto": c.upload_veto }))
             }
             ("GET", "/api/chars") => Resp::ok(self.chars_json()),
@@ -605,7 +610,7 @@ impl Ui {
                     if skip == Some(true) {
                         c.skip_chars.push(key);
                     }
-                }).map_err(|e| Resp::err(500, &e.to_string()))?;
+                }).map_err(unsaved)?;
                 Resp::ok(json!({ "ok": true }))
             }
             ("GET", "/api/log") => {
@@ -655,7 +660,7 @@ impl Ui {
             }
             ("POST", "/api/shortcut") => match shortcut::create() {
                 Ok(p) => Resp::ok(json!({ "ok": true, "path": p.display().to_string() })),
-                Err(e) => Resp::err(500, &self.scrub(&format!("Could not make the shortcut: {e}"))),
+                Err(e) => Resp::err(500, &self.scrub(&format!("Could not make the shortcut: {e:#}"))),
             },
             _ => Resp::err(404, "Not found."),
         })
@@ -709,7 +714,10 @@ impl Ui {
 
     fn link_poll(&self) -> Value {
         let mut l = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = l.as_ref() else { return json!({ "state": "error", "msg": "Press \"Link this computer\" first." }) };
+        let Some(s) = l.as_ref() else {
+            // linked already, when the page missed that answer: starting to sync took longer than it waits
+            return if self.dirs.token_get().is_some() { json!({ "state": "linked", "msg": "" }) } else { json!({ "state": "error", "msg": "Press \"Link this computer\" first." }) };
+        };
         if self.now() >= s.expires {
             *l = None;
             return json!({ "state": "expired", "msg": "The link code expired. Press the button again." });
@@ -725,6 +733,8 @@ impl Ui {
                 self.maybe_start();
                 json!({ "state": "linked", "msg": "" })
             }
+            // busy (429, 5xx) or no network: the code stays good until it expires
+            Err(e) if e.downcast_ref::<crate::api::Retryable>().is_some() => json!({ "state": "waiting", "msg": self.scrub(&run::still_waiting(&e)), "code": s.code, "url": s.url }),
             Err(e) => {
                 *l = None;
                 json!({ "state": "error", "msg": self.scrub(&e.to_string()) })

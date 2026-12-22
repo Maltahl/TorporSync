@@ -400,6 +400,7 @@ fn link_flow_saves_the_token_and_starts_syncing() {
     let w = t.get(&s, "/api/link/poll").json();
     assert_eq!((&w["state"], &w["code"], &w["url"]), (&serde_json::json!("waiting"), &st["code"], &st["url"]), "a page opened again goes on waiting with the same code");
     assert_eq!(t.get(&s, "/api/link/poll").json()["state"], "linked");
+    assert_eq!(t.get(&s, "/api/link/poll").json()["state"], "linked", "a page that missed that answer asks again");
     assert_eq!(t.dirs.token_get().as_deref(), Some("tsy_newtoken"));
     assert_eq!(t.started.lock().unwrap().len(), 1);
     assert_eq!(t.get(&s, "/api/status").json()["account"]["token_hint"], "...oken");
@@ -410,6 +411,51 @@ fn link_flow_saves_the_token_and_starts_syncing() {
     t.post(&s, "/api/link/start", serde_json::json!({}));
     t.get(&s, "/api/link/poll");
     assert_eq!(t.get(&s, "/api/status").json()["restart_needed"], true);
+}
+
+// round 2 P-2: the page asks "linked yet?" every 4 seconds. A busy site (429, 5xx) or no network ended the link, although the code was still good
+#[test]
+fn a_link_goes_on_waiting_while_the_site_is_busy_or_away_and_can_be_stopped() {
+    let (answers, asked) = (Arc::new(Mutex::new(Vec::<(u16, &'static str)>::new())), Arc::new(AtomicU64::new(0)));
+    let (a2, n2) = (answers.clone(), asked.clone());
+    let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", srv.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || {
+        for r in srv.incoming_requests() {
+            let (code, body) = if r.url().ends_with("/start") { (200, r#"{"code":"AB-CD","poll":"pp","expiresIn":600}"#) } else { n2.fetch_add(1, Ordering::SeqCst); a2.lock().unwrap().pop().unwrap_or((202, "{}")) };
+            let _ = r.respond(tiny_http::Response::from_string(body).with_status_code(code));
+        }
+    });
+    let t = setup();
+    let s = login(&t);
+    let site = |b: &str| { t.dirs.update_config(|c| c.api = Some(b.into())).unwrap(); };
+    let poll = || { let p = t.get(&s, "/api/link/poll").json(); (p["state"].as_str().unwrap().to_string(), p["msg"].as_str().unwrap().to_string(), p["code"].as_str().unwrap_or("").to_string()) };
+    let start = || assert_eq!(t.post(&s, "/api/link/start", serde_json::json!({})).status, 200);
+    site(&base);
+    start();
+    for (answer, said) in [((429, r#"{"error":"rate_limited","message":"Too many writes: wait a minute"}"#), "Too many writes: wait a minute"), ((502, "<html></html>"), "Bad Gateway")] {
+        answers.lock().unwrap().push(answer);
+        let (state, msg, code) = poll();
+        assert!(state == "waiting" && code == "AB-CD" && msg.starts_with("Still waiting") && msg.contains(said), "{state}: {msg}");
+    }
+    site("http://127.0.0.1:1"); // no network
+    let (state, msg, _) = poll();
+    assert!(state == "waiting" && msg.contains("did not answer"), "{state}: {msg}");
+    site(&base);
+    assert_eq!(poll(), ("waiting".into(), "".into(), "AB-CD".into()), "the site answers again");
+    // nobody pressed Confirm: over when the code is, whatever the site answers
+    t.clock.fetch_add(601, Ordering::SeqCst);
+    assert_eq!(poll().0, "expired");
+    // Cancel: the program forgets the code too, or the Account page would go on with it when it is opened again
+    start();
+    let n = asked.load(Ordering::SeqCst);
+    assert_eq!(t.post(&s, "/api/link/cancel", serde_json::json!({})).status, 200);
+    assert_eq!((poll().0, asked.load(Ordering::SeqCst)), ("error".into(), n), "the site is not asked any more");
+    // an answer that will not change ends it, and says why
+    start();
+    answers.lock().unwrap().push((410, r#"{"error":"gone","message":"Unknown or expired code: start the link again"}"#));
+    let (state, msg, _) = poll();
+    assert!(state == "error" && msg.contains("Unknown or expired code: start the link again") && !msg.contains('{'), "{state}: {msg}");
 }
 
 #[test]
@@ -439,6 +485,11 @@ fn consent_is_read_per_account_and_veto_and_skip_are_saved() {
     t.post(&s, "/api/veto", serde_json::json!({ "kind": "prices", "on": false }));
     assert!(t.dirs.load().upload_veto.is_empty());
     assert_eq!(t.post(&s, "/api/chars/skip", serde_json::json!({ "name": "", "realm": "x", "skip": true })).status, 400);
+    // a setting that cannot be saved says so, and why
+    fs::remove_dir_all(&t.dirs.config).unwrap();
+    fs::write(&t.dirs.config, "a file where the folder belongs").unwrap();
+    let r = t.post(&s, "/api/veto", serde_json::json!({ "kind": "prices", "on": true }));
+    assert!(r.status == 500 && r.json()["error"].as_str().unwrap().starts_with("The setting could not be saved: ") && r.body.contains("os error"), "{}", r.body);
 }
 
 // ---- the veto and skip switches act inside the upload modules (no window needed)

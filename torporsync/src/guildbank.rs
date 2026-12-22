@@ -1,8 +1,9 @@
 //! GLD-03 shared guild bank, up only: when `TorporSimDB.comms.consent.bankchar == true` ("This is the guild bank character", off by
 //! default), the parts this client read itself (`mine = true`, addon Guild.lua) in `TorporSimDB.bankshare[<guild-realm>]` are posted to
 //! `POST /api/sync/guildbank` (aggro server/guildbank.js) whenever they change. An explicit No calls `DELETE /api/sync/guildbank` once
-//! per change to No (up::leaves; `state.json board_sent["bank|<file>"]` = this file's bank went up). Only account-wide SavedVariables files are read.
-use crate::{api::Api, config::Dirs, lua, up};
+//! per change to No (up::leaves; `state.json board_sent["bankchar|<file>"]` = this file's bank went up, "forgot|bankchar|<src>" = its No was carried out, until the next
+//! Yes; "bank|<file>" there is the treasurer's log of dues.rs). Only account-wide SavedVariables files are read.
+use crate::{api::Api, config::Dirs, farms, lua, up};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,22 @@ pub fn read(text: &str) -> Option<(Option<bool>, Vec<Value>)> {
 /// What was last sent per file (in memory: a restart sends the newest read once more; the server keeps the newest per part anyway).
 pub type Sent = HashMap<PathBuf, u64>;
 
+const NOTED: &str = "forgot|bankchar"; // board_sent: this state.json notes a No that was carried out
+fn forgot(p: &Path) -> String { format!("{NOTED}|{}", farms::src_of(p)) }
+
+/// The empty `Sent` of a start, taken before the first pass. Up to 0.6.4 a No was carried out at every start and noted nowhere: what the last pass of that version saw (the file
+/// is older) is done, or the update would once more delete the bank that the member's other computer shares.
+pub fn start(dirs: &Dirs, wow: &Path) -> Sent {
+    let st = dirs.load_state();
+    if !st.board_sent.contains_key(NOTED) {
+        let last = st.last_up.filter(|r| r.ok && !crate::config::vetoed(&dirs.load(), "bankchar")).map_or(0, |r| r.at); // (paused, it did nothing)
+        let seen = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < std::time::UNIX_EPOCH + std::time::Duration::from_secs(last));
+        let done: Vec<_> = up::account_files(wow).iter().filter(|(p, t)| seen(p) && up::consent(t, "bankchar") == Some(false)).map(|(p, _)| (forgot(p), 1)).collect();
+        let _ = dirs.update_state(|st| st.board_sent.extend(done.into_iter().chain([(NOTED.into(), 1)])));
+    }
+    Sent::new()
+}
+
 pub fn post_guildbank(api: &Api, dirs: &Dirs, wow: &Path, sent: &mut Sent) {
     let files = up::account_files(wow);
     let mut reads: Vec<_> = files.iter().filter_map(|(p, t)| read(t).map(|r| (p.clone(), t, r))).collect();
@@ -90,23 +107,24 @@ pub fn post_guildbank(api: &Api, dirs: &Dirs, wow: &Path, sent: &mut Sent) {
         if sent.get(&p) == Some(&h) {
             continue;
         }
-        let mark = format!("bank|{}", p.display());
+        let (mark, gone, marks) = (format!("bankchar|{}", p.display()), forgot(&p), dirs.load_state().board_sent);
         let done = match yes {
-            Some(false) if up::leaves(&files, text, "bankchar", dirs.load_state().board_sent.contains_key(&mark)) => api.guildbank_forget().map(|_| {
+            Some(false) if !marks.contains_key(&gone) && up::leaves(&files, text, "bankchar", marks.contains_key(&mark)) => api.guildbank_forget().map(|_| {
                 sent.clear();
-                let _ = dirs.update_state(|st| st.board_sent.retain(|k, _| !k.starts_with("bank|")));
+                let _ = dirs.update_state(|st| { st.board_sent.retain(|k, _| !k.starts_with("bankchar|")); st.board_sent.insert(gone.clone(), 1); });
             }),
             Some(true) if !crate::config::vetoed(&dirs.load(), "bankchar") => posts.iter().try_for_each(|b| api.guildbank_post(b).map(|_| ())), // UI "Pause on this computer"
             _ => continue,
         };
         match done {
             Ok(()) => {
-                if yes == Some(true) && !posts.is_empty() && !dirs.load_state().board_sent.contains_key(&mark) { let _ = dirs.update_state(|st| st.board_sent.insert(mark, 1)); }
+                if yes == Some(true) { let _ = dirs.update_state(|st| { st.board_sent.remove(&gone); if !posts.is_empty() { st.board_sent.insert(mark, 1); } }); }
                 sent.insert(p, h);
             }
             Err(e) => {
                 // another guild's bank or no longer a member: said once, not retried until the data changes
                 if e.to_string().starts_with("HTTP 403") {
+                    if yes == Some(false) { let _ = dirs.update_state(|st| st.board_sent.insert(gone, 1)); }
                     sent.insert(p, h);
                 }
                 dirs.log(&format!("guild bank upload: {e}"));

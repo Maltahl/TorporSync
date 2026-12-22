@@ -60,7 +60,7 @@ fn auto_backup(dirs: &Dirs, wow: &Path) {
     match crate::backup::snapshot(wow, &dirs.backups(), &crate::backup::picked(&dirs.load().backup_addons), now, false) {
         Ok(Some(id)) => dirs.log(&format!("config backup {id} taken")),
         Ok(None) => {}
-        Err(e) => dirs.log(&format!("config backup: {e}")),
+        Err(e) => dirs.log(&format!("config backup: {e:#}")),
     }
 }
 
@@ -177,6 +177,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
 pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Api::new(&dirs.api(), Some(token));
+    let mut bank = crate::guildbank::start(dirs, wow);
     let mut upped = 0;
     let mut failed = false;
     let mut acked = vec![];
@@ -190,7 +191,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
-    crate::guildbank::post_guildbank(&api, dirs, wow, &mut Default::default());
+    crate::guildbank::post_guildbank(&api, dirs, wow, &mut bank);
     crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
     crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
     crate::duels::post_duels(&api, dirs, wow); // PvP duel ladder: consent "pvpladder" only
@@ -222,7 +223,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let pos = std::cell::RefCell::new(crate::positions::PosState::default());
     let cd = std::cell::RefCell::new(crate::profcd::CdState::default());
     let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
-    let bank = std::cell::RefCell::new(crate::guildbank::Sent::new());
+    let bank = std::cell::RefCell::new(crate::guildbank::start(dirs, wow));
     let go = |p: &Path| {
         let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
         // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua
@@ -361,7 +362,7 @@ fn speak(dirs: &Dirs, wow: &Path, text: &str) -> Option<u8> {
     match voice::write_slot(&addons(wow), n, text, &|t, out| voice::piper_ogg(&cfg, &dirs.data, t, out)) {
         Ok(()) => Some(n),
         Err(e) => {
-            dirs.log(&format!("voice: {e}"));
+            dirs.log(&format!("voice: {e:#}"));
             let _ = dirs.update_state(|st| voice::release(st, n));
             None
         }
@@ -404,14 +405,23 @@ pub fn answer_loop(api: &Api, dirs: &Dirs, wow: &Path, wait: u64) {
 }
 
 /// Save the token of a new link and revoke the one this computer had: a token left alive would count as another computer for 30 days, and what it sent
-/// (ratings, PvP lists) would stay beside what this one sends.
+/// (ratings, PvP lists) would stay beside what this one sends. To the server a new link is a new computer: what it keeps per computer (ratings, PvP lists, farm loot,
+/// dungeon routes) is nobody's now and the next upload of the member's other computer replaces it, so it goes up once more. The marks become 0, no hash of anything, and
+/// stay marks: a list that is empty by now goes up as well. Those of a carried out No and of the error reports (one list per account) are left alone.
 pub fn linked(dirs: &Dirs, base: &str, token: &str) -> Result<()> {
     let old = dirs.token_get().filter(|o| o != token);
     dirs.token_set(token)?;
     if let Some(e) = old.and_then(|o| Api::new(base, Some(o)).unlink().err()) { dirs.log(&format!("the old link could not be revoked: {e}")) }
+    let _ = dirs.update_state(|st| {
+        let sets = st.rating_sent.iter_mut().chain(&mut st.farm_sent).chain(&mut st.route_sent).filter(|(k, _)| !k.starts_with("forgot|") && !k.starts_with("errors|"));
+        for (_, h) in sets.chain(st.lfg_sent.iter_mut().filter(|(k, _)| k.starts_with("pvp|"))) { *h = 0 }
+    });
     dirs.log("linked");
     Ok(())
 }
+
+/// How often to ask "linked yet?" (ui/app.js the same): the site takes 30 writes a minute from an address, and the browser the player logs in with shares it
+pub const LINK_POLL: Duration = Duration::from_secs(4);
 
 /// Device-code link: show the code, open the site, poll until a token arrives. `open` shows the URL (the browser in the CLI).
 pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> Result<()> {
@@ -421,16 +431,28 @@ pub fn link(dirs: &Dirs, api: &Api, open: impl Fn(&str), interval: Duration) -> 
     println!("Link code: {}\nOpen {url} and confirm (logged in).", s.code);
     open(&url);
     let end = Instant::now() + Duration::from_secs(s.expires_in);
+    let mut said = String::new();
     while Instant::now() < end {
-        if let Some(t) = api::retry(&api::backoff()[..2], || api.link_poll(&s.poll))? {
-            linked(dirs, &api.base, &t)?;
-            println!("Linked.");
-            return Ok(());
+        match api.link_poll(&s.poll) {
+            Ok(Some(t)) => {
+                linked(dirs, &api.base, &t)?;
+                println!("Linked.");
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // busy (429, 5xx) or no network: the code stays good until it expires
+                if e.downcast_ref::<api::Retryable>().is_none() { return Err(e) }
+                if said != e.to_string() { said = e.to_string(); println!("{}", still_waiting(&e)) }
+            }
         }
         thread::sleep(interval);
     }
     anyhow::bail!("the code expired; run `torporsync link` again")
 }
+
+/// What the player reads while a link waits and the site could not answer
+pub fn still_waiting(e: &anyhow::Error) -> String { format!("Still waiting, TorporSync asks again in a moment. Last try: {e}") }
 
 pub fn open_browser(url: &str) {
     let r = if cfg!(windows) {

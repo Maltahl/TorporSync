@@ -2,7 +2,8 @@
 //! Up: a member who said yes to price sharing (`TorporSimDB.comms.consent.prices == true`, Consent.lua kind "prices") has their PriceHistory
 //! (`TorporSimDB.ph.ah["<realm>-<AH>"][itemId] = { r = raw, d = daily }`, base-36 strings, addon PriceHistory.lua) uploaded as deltas since the
 //! last upload (`state.json price_marks`, per book: newest raw `at` and daily `day` sent) to `POST /api/sync/prices`. Points marked imported
-//! (",i": the owner's Blackthornes scans) are never sent.
+//! (",i": the owner's Blackthornes scans) are never sent. A key without a realm ("-Alliance") goes up as the account's home realm (`realm_of`); a book the
+//! site refuses as another realm's goes up again only with what is new in it.
 //! Down: `GET /api/sync/prices/master` -> `AddOns/TorporSim_Guild/PriceMaster.lua` (`TorporSimPriceMaster = { v, at, realm, ah = { Alliance = { [id] = "<daily>" } } }`,
 //! the same daily string format the addon parses), a copy kept in the data dir to put back after a guild-addon replace. The master's `bnet` (the
 //! Blizzard AH feed: Alliance and Blackwater, "min,median,qty,m3,m14" base 36 per item) goes in as `bnet = { at, realm, ah }` (addon PriceHistory.Blizzard).
@@ -90,6 +91,14 @@ pub fn imports_ok(text: &str) -> bool {
         && v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("prices")) == Some(&lua::Lv::Bool(true))
         && v.get("comms").and_then(|c| c.get("ver")).and_then(|c| c.get("prices")).and_then(|x| x.num()).unwrap_or(1.0) >= IMPORTS_VER)
 }
+
+/// The realm most characters of this WoW account play on, by the number in their GUIDs (`TorporSimDB.ahHome`, addon AH.lua from 4.28.4 on); "" when the file does not say
+fn home_realm(text: &str) -> String {
+    let db = lua::parse_file(text).unwrap_or_default().into_iter().find(|(n, _)| n == "TorporSimDB");
+    db.and_then(|(_, v)| Some(v.get("ahHome")?.str()?.to_string())).filter(|h| h.len() <= 10 && h.bytes().all(|c| c.is_ascii_digit())).unwrap_or_default()
+}
+/// The realm to name to the site: a key without one ("-Alliance", the Forever client rarely says it) is the account's home realm, which need not be the guild's
+fn realm_of<'a>(named: &'a str, home: &'a str) -> &'a str { if home.is_empty() || !named.trim_matches([' ', '?']).is_empty() { named } else { home } }
 
 /// -> (consent "prices" given, its books, the last scans' ladders); None when the file does not parse or has no TorporSimDB (WoW half-way through writing it:
 /// never read as consent withdrawn). Rows hold the server's bounds, so one odd value never blocks a whole book.
@@ -194,16 +203,17 @@ pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
         // F192: the other AH addons' prices of this WoW account (Auctionator, TSM's own accounting, Blackthornes), under the same consent at text 3,
         // tagged with their source; the days our own scans hold stay out (imports.rs), the server keeps own scans first as well
         let others = if imports_ok(text) { p.parent().map(|d| crate::imports::for_account(d, &books)).unwrap_or_default() } else { vec![] };
+        let home = home_realm(text); // (the marks keep the realm of the key: a new name would send everything once more)
         for (b, src) in books.iter().map(|b| (b, "scan")).chain(others.iter().map(|(s, b)| (b, *s))) {
             let key = if src == "scan" { format!("{file}{}|{}", b.realm, b.ah) } else { format!("{file}{}|{}|{src}", b.realm, b.ah) };
-            if !send_book(api, dirs, &key, b, src, now) { return }
+            if !send_book(api, dirs, &key, b, realm_of(&b.realm, &home), src, now) { return }
         }
         // the last scan's ladders: once per scan, within the server's 14 days
         for l in lads {
             let key = format!("{file}{}|{}|ladder", l.realm, l.ah);
             let sent = dirs.load_state().price_marks.get(&key).map_or(0, |m| m.raw);
             if l.at <= sent || l.at < now - KEEP_DAYS * 86400 || l.items.is_empty() { continue }
-            match l.items.chunks(LADDER_PART).try_for_each(|part| api.ladder(&json!({ "realm": l.realm, "ah": l.ah, "at": l.at, "items": part })).map(|_| ())) {
+            match l.items.chunks(LADDER_PART).try_for_each(|part| api.ladder(&json!({ "realm": realm_of(&l.realm, &home), "ah": l.ah, "at": l.at, "items": part })).map(|_| ())) {
                 Ok(_) => {
                     let _ = dirs.update_state(|st| { st.price_marks.insert(key.clone(), Mark { raw: l.at, ..Default::default() }); });
                     dirs.log(&format!("prices: the ladders of {} items of {key} shared with the guild", l.items.len()));
@@ -221,20 +231,24 @@ pub fn post_prices(api: &Api, dirs: &Dirs, wow: &Path) {
 
 /// One book's delta, in chunks, to POST /api/sync/prices (src "scan" = our own scans, else the addon it came from; those send daily rows only).
 /// The mark moves after each stored chunk. -> false when the pass must end (429 / 5xx / network); a refused book just stops.
-fn send_book(api: &Api, dirs: &Dirs, key: &str, b: &Book, src: &str, now: i64) -> bool {
+fn send_book(api: &Api, dirs: &Dirs, key: &str, b: &Book, realm: &str, src: &str, now: i64) -> bool {
     let mut mark = dirs.load_state().price_marks.get(key).cloned().unwrap_or_default();
-    let (raw, daily, _) = delta(b, &mark, now);
+    let (raw, daily, all) = delta(b, &mark, now);
     for i in 0..raw.len().max(daily.len()).div_ceil(CHUNK) {
         let part = |v: usize| (i * CHUNK).min(v)..((i + 1) * CHUNK).min(v);
         let (r, d) = (&raw[part(raw.len())], &daily[part(daily.len())]);
-        let mut body = json!({ "realm": b.realm, "ah": b.ah, "raw": r, "daily": d });
+        let mut body = json!({ "realm": realm, "ah": b.ah, "raw": r, "daily": d });
         if src != "scan" { body["src"] = json!(src) }
         let sent = api.prices(&body);
         if let Err(e) = &sent {
             dirs.log(&format!("prices upload ({key}): {e}"));
             // 429 / 5xx / network: the pass ends (next pass resumes); a refusal of this book (e.g. an alt's other realm type): the next book;
             // too big for the site: only this part is given up
-            if !crate::api::too_big(e) { return e.downcast_ref::<crate::api::Retryable>().is_none() }
+            if !crate::api::too_big(e) {
+                // another realm's prices are never the guild's: the mark moves all the same (as the ladders' does), so only what is new in the book is tried again
+                if e.downcast_ref::<crate::api::Refused>().is_some_and(|r| r.code == "wrong_realm") { let _ = dirs.update_state(|st| st.price_marks.insert(key.to_string(), all)); }
+                return e.downcast_ref::<crate::api::Retryable>().is_none()
+            }
         }
         // raw: up to just before the next chunk's first point (a scan's points share one `at`: after an error half-way through a scan
         // of > CHUNK items its first chunks go again, the server keeps one row per item and time); days: per item

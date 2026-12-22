@@ -225,18 +225,24 @@ async function vAccount(main) {
   const linkBtn = h("button", { class: "btn primary", type: "button", text: "Link this computer" });
   const wait = (r) => {
     linkBtn.hidden = true; // pressed again it would ask for another code
+    const late = h("p", { class: "hint" }); // the site could not answer the last question
+    const say = (msg) => { late.hidden = !msg; if (late.textContent !== msg) late.textContent = msg; };
+    say(r.msg || "");
     out.replaceChildren(h("p", { text: "The guild site has opened in your browser. Check that it shows this code, then press Confirm link there:" }), h("p", { class: "linkcode mono", text: r.code }),
-      h("p", { class: "hint" }, "Waiting for you to press Confirm on the site... If the page did not open, ", h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", text: "open it here" }), "."),
-      h("button", { class: "btn", type: "button", text: "Cancel", onclick: () => { stop(); linkBtn.hidden = false; out.replaceChildren(); } }));
+      h("p", { class: "hint" }, "Waiting for you to press Confirm on the site... If the page did not open, ", h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", text: "open it here" }), "."), late,
+      h("button", { class: "btn", type: "button", text: "Cancel", onclick: () => { stop(); linkBtn.hidden = false; out.replaceChildren(); api("POST", "/api/link/cancel").catch(fail); } }));
     stop();
-    poller = setInterval(async () => {
+    let asking = false; // without a network one question takes up to 20 seconds
+    poller = setInterval(async () => { // every 4 s: the site takes 30 writes a minute from this address, and the login in the browser needs some of them
+      if (asking) return;
+      asking = true;
       try {
         const p = await get("/api/link/poll");
-        if (p.state === "waiting") return;
+        if (p.state === "waiting") return say(p.msg);
         stop();
         if (p.state === "linked") { toast("Linked."); route(); } else { linkBtn.hidden = false; out.replaceChildren(h("p", { text: p.msg || "Linking did not work." })); }
-      } catch (e) { stop(); fail(e); }
-    }, 2000);
+      } catch (e) { if (e instanceof Closed) { stop(); showClosed(); } else say("Still waiting, TorporSync asks again in a moment."); } finally { asking = false; }
+    }, 4000);
     timer = poller;
   };
   linkBtn.addEventListener("click", async () => { try { wait((await api("POST", "/api/link/start")).data); } catch (e) { fail(e); } });

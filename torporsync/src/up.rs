@@ -1,6 +1,6 @@
 //! Up-sync: TorporSim.lua SavedVariables -> TSIM-CHAR1 strings -> POST /api/import; relay blobs -> POST /api/sync/relay.
 use crate::{api::{self, Api}, config::Dirs, lua};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -83,6 +83,12 @@ pub fn leaves(files: &[(PathBuf, String)], text: &str, kind: &str, sent: bool) -
     consent(text, kind) == Some(false) && (sent || withdrawn(files, kind))
 }
 
+/// Ratings, PvP lists and error reports go up as ONE set for all WoW accounts here, and the next set leaves out an account that says No by then. Does one say No whose part is in the
+/// set that went up (`sent` has its file's mark, "<prefix><path>")? While no next set goes up (the kind is paused here) the server has to forget.
+pub fn left_in_set(files: &[(PathBuf, String)], kind: &str, sent: &HashMap<String, u64>, prefix: &str) -> bool {
+    files.iter().any(|(p, t)| sent.contains_key(&format!("{prefix}{}", p.display())) && consent(t, kind) == Some(false))
+}
+
 /// "Ann Smith-Jones-PvP" -> "Ann Smith-Jones": the character's name in an addon key "<First Surname>-<realm>" (Export.lua CharKey). A surname may hold a "-".
 /// The realm is a ruleset ("PvP", "RP-PvP"), "?", or the surname once more on a client that names no realm.
 pub fn name_of_key(k: &str) -> &str {
@@ -157,7 +163,7 @@ fn without_personal(j: &str) -> String {
 /// Characters in `cfg.skip_chars` are not sent; with the "personal" kind paused the personal block is left out of each export.
 pub fn upload_file(api: &Api, dirs: &Dirs, path: &Path, delays: &[Duration]) -> Result<(usize, Vec<String>)> {
     let text = read_sv(path)?;
-    let found = extract(&text)?;
+    let found = extract(&text).map_err(|e| anyhow!("the game's TorporSim.lua is not whole, the next /reload or logout writes it again ({e})"))?;
     let keys = char_keys(&text);
     let cfg = dirs.load();
     let known = dirs.load_state().uploaded;

@@ -1384,7 +1384,7 @@ fn only_an_explicit_no_makes_the_server_forget() {
             let n = u.len();
             u.sort();
             u.dedup();
-            if n != u.len() && kind != "bankchar" { u.push("twice".into()) } // (the bank remembers in memory, this test's uploader forgets)
+            if n != u.len() { u.push("twice".into()) }
             u
         };
         let mut want = |what: &str, got: Vec<String>, ok: bool| if !ok { wrong.push(format!("{kind}, {what}: {got:?}")) };
@@ -1770,4 +1770,230 @@ fn linking_again_revokes_the_old_token() {
     let r = l.iter().find(|r| r.0 == "DELETE").expect("the old token is revoked");
     assert_eq!((r.1.as_str(), r.2.as_deref()), ("/api/sync/link", Some("Bearer oldtok")));
     assert_eq!(d.token_get().as_deref(), Some("newtok"));
+}
+
+// ---------------------------------------------------------------- 0.6.5, review round 2
+
+/// A TorporSim.lua that shares what the guild server keeps per computer (ratings, PvP lists, farm loot, dungeon routes) and its error reports; `n` ratings and list entries
+fn per_computer(n: usize) -> Vec<u8> {
+    let now = unix_now();
+    let of = |row: String| (0..n).map(|i| format!("[{}] = {{ {row} }}, ", i + 1)).collect::<String>();
+    let (rated, kos) = (of(format!(r#"["nm"] = "Dax Holt", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now}"#)), of(format!(r#"["n"] = "Evil Orc", ["t"] = {now}, ["by"] = "Ann Stone", ["own"] = true"#)));
+    format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["ratings"] = true, ["pvplists"] = true, ["farms"] = true, ["routes"] = true, ["errors"] = true }} }},
+      ["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{ {rated} }} }}, ["pvplists"] = {{ ["kos"] = {{ {kos} }} }},
+      ["farmLoot"] = {{ ["Defias Thug"] = {{ ["k"] = 20, ["c"] = 400, ["i"] = {{ [2589] = 7 }} }} }},
+      ["routerec"] = {{ ["upload"] = {{ ["v"] = 1, ["runs"] = {{ {{ ["n"] = "The Deadmines", ["s"] = 1000, ["e"] = 2800 }} }} }} }},
+      ["errorUpload"] = {{ ["v"] = 1, ["errors"] = {{ {{ ["msg"] = "AH.lua:1: nil", ["ver"] = "4.28.4", ["count"] = 1, ["last"] = 9 }} }} }} }}"#).into_bytes()
+}
+
+// I-2: to the guild server a new link is a new computer. What this one sent under the old link is nobody's then, and the member's other computer replaces it: it goes up once
+// more, also after "Unlink". A No that was carried out and the error reports (one list per account) are not repeated
+#[test]
+fn a_new_link_sends_what_the_server_keeps_per_computer_once_more() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|r| match r.1.as_str() {
+        "/api/sync/link/start" => (200, json(r#"{"code":"ABCD-EFGH","poll":"p","expiresIn":30}"#)),
+        "/api/sync/link/poll" => (200, json(r#"{"token":"newtok"}"#)),
+        _ => (200, json("{}")),
+    });
+    let (t, d) = accounts(&[("A", &per_computer(1)), ("B", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["farms"] = false, ["routes"] = false } } }"#)]);
+    let link = || { run::link(&d, &Api::new(&m.base, None), |_| {}, Duration::from_millis(1)).unwrap(); calls(&m); };
+    let pass = || {
+        let api = Api::new(&m.base, d.token_get());
+        for kind in ["ratings", "pvplists", "farms", "routes", "errors"] { FORGETS.iter().find(|f| f.0 == kind).unwrap().1(&api, &d, t.path()) }
+        calls(&m)
+    };
+    let four = ["POST /api/sync/ratings", "POST /api/sync/pvplists", "POST /api/sync/farms", "POST /api/sync/routes"];
+    link();
+    let first = pass();
+    assert_eq!((first.len(), first.iter().filter(|c| c.starts_with("DELETE")).count()), (7, 2), "the five of A and the two No of B: {first:?}");
+    assert!(pass().is_empty());
+    link();
+    assert_eq!(pass(), four, "linked again");
+    d.token_clear();
+    link();
+    assert_eq!(pass(), four, "unlinked first");
+    assert!(pass().is_empty(), "once");
+    // taken back in the game before the new link: the empty set goes up as well, or the server would keep the entries
+    put(t.path(), "A", &per_computer(0));
+    link();
+    assert_eq!(pass(), four, "the lists are empty now");
+}
+
+// I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
+// says which one. And a book the site refuses for its realm went up again in full at every /reload
+#[test]
+fn prices_name_the_accounts_home_realm_and_a_refused_book_waits_for_a_new_scan() {
+    let m = mock(|r| if r.3.contains(r#""realm":"5003""#) { (400, json(r#"{"error":"wrong_realm","message":"Prices of another realm are not the guild's"}"#)) } else { (200, json("{}")) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |home: &str, scans: &[u64]| format!(r#"TorporSimDB = {{ {home} ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 3 }} }},
+        ["ph"] = {{ ["ah"] = {{ ["-Alliance"] = {{ [2592] = {{ ["r"] = "{}", ["d"] = "{},2o,2p,2q,2p,4,3;" }} }}, ["6946-Alliance"] = {{ [2592] = {{ ["r"] = "{},2s,32,5,0;" }} }} }} }},
+        ["ah"] = {{ ["-Alliance"] = {{ ["full"] = true, ["at"] = {}, ["dist"] = {{ [2592] = {{ 10, 5 }} }} }} }} }}"#,
+        scans.iter().map(|s| format!("{},2s,32,5,0;", b36(now - s))).collect::<String>(), b36(now / 86400 - 5), b36(now - 600), now - scans.last().unwrap()).into_bytes();
+    // (what, realm, raw rows, daily rows) of every upload since the last look
+    let pass = |d: &Dirs, wow: &std::path::Path| {
+        torporsync::prices::post_prices(&api, d, wow);
+        let mut l: Vec<_> = m.log.lock().unwrap().drain(..).map(|r| { let v: serde_json::Value = serde_json::from_str(&r.3).unwrap(); let n = |k: &str| v[k].as_array().map_or(0, |a| a.len());
+            (format!("{}{}", r.1.rsplit('/').next().unwrap(), v["src"].as_str().map(|s| format!(" {s}")).unwrap_or_default()), v["realm"].as_str().unwrap().to_string(), n("raw"), n("daily")) }).collect();
+        l.sort();
+        l
+    };
+    let row = |what: &str, realm: &str, raw: usize, daily: usize| (what.to_string(), realm.to_string(), raw, daily);
+    // the home realm is another one: its scans, its ladders and the unnamed realm of another auction addon are refused, the alt on the guild's realm is not
+    let (t, d) = accounts(&[("A", &sv(r#"["ahHome"] = "5003","#, &[7200, 600]))]);
+    let dir = t.path().join("WTF/Account/A/SavedVariables");
+    fs::write(dir.join("Blackthornes_TS.lua"), format!(r#"BlackthornesTSDB = {{ ["prices"] = {{ ["UnknownRealm-Alliance"] = {{ [2589] = {{ ["min"] = 100, ["quantity"] = 5, ["seen"] = {} }} }} }} }}"#, now - 600)).unwrap();
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "5003", 0, 0), row("prices", "5003", 2, 1), row("prices", "6946", 1, 0), row("prices blackthornes", "5003", 0, 1)]);
+    assert!(pass(&d, t.path()).is_empty(), "nothing new: not asked again");
+    let file = dir.join("TorporSim.lua").display().to_string();
+    let mut marks: Vec<_> = d.load_state().price_marks.into_keys().map(|k| k.replace(&file, "F")).collect();
+    marks.sort();
+    assert_eq!(marks, ["F|6946|Alliance", "F||Alliance", "F||Alliance|blackthornes", "F||Alliance|ladder"], "the names of the marks are those of 0.6.4");
+    put(t.path(), "A", &sv(r#"["ahHome"] = "5003","#, &[7200, 600, 60]));
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "5003", 0, 0), row("prices", "5003", 1, 0)], "a new scan: only that one");
+    // the guild's realm is home: what 0.6.4 sent without a name is not sent again, the next scan names it
+    let (t, d) = accounts(&[("A", &sv("", &[7200, 600]))]);
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "", 0, 0), row("prices", "", 2, 1), row("prices", "6946", 1, 0)], "a TorporSim up to 4.28.3 does not say its home realm");
+    put(t.path(), "A", &sv(r#"["ahHome"] = "6946","#, &[7200, 600]));
+    assert!(pass(&d, t.path()).is_empty());
+    put(t.path(), "A", &sv(r#"["ahHome"] = "6946","#, &[7200, 600, 60]));
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "6946", 0, 0), row("prices", "6946", 1, 0)]);
+}
+
+// N-3: the ratings, PvP lists and error reports of all WoW accounts here are one set on the server, and a paused kind sends no new one that leaves an account out: its No has to
+// delete. A pause alone sends nothing, also beside an account that never shared
+#[test]
+fn a_no_beside_a_yes_counts_while_the_kind_is_paused() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |kind: &str, v: &str, who: &str| {
+        let data = match kind {
+            "ratings" => format!(r#"["ratings"] = {{ ["me"] = "Ann Stone", ["main"] = "Ann Stone", ["r"] = {{ {{ ["nm"] = "{who}", ["rg"] = "PvP", ["f"] = "alliance", ["u"] = 1, ["tg"] = 1, ["s"] = true, ["w"] = 0.8, ["e"] = {now}, ["at"] = {now} }} }} }}"#),
+            "pvplists" => format!(r#"["pvplists"] = {{ ["kos"] = {{ {{ ["n"] = "{who}", ["t"] = {now}, ["by"] = "Ann Stone", ["own"] = true }} }} }}"#),
+            _ => format!(r#"["errorUpload"] = {{ ["v"] = 1, ["errors"] = {{ {{ ["msg"] = "{who}", ["ver"] = "4.28.4", ["count"] = 1, ["last"] = {now} }} }} }}"#),
+        };
+        format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["{kind}"] = {v} }} }}, {data} }}"#).into_bytes()
+    };
+    let mut wrong = vec![];
+    for kind in ["ratings", "pvplists", "errors"] {
+        let post = FORGETS.iter().find(|f| f.0 == kind).unwrap().1;
+        let mut want = |what: &str, got: Vec<String>, want: &[&str]| if got != want.iter().map(|w| format!("{w} /api/sync/{kind}")).collect::<Vec<_>>() { wrong.push(format!("{kind}, {what}: {got:?}")) };
+        let pause = |d: &Dirs, on: bool| { d.update_config(|c| c.upload_veto = if on { vec![kind.into()] } else { vec![] }).unwrap(); };
+        let (t, d) = accounts(&[("A", &sv(kind, "true", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        let pass = |d: &Dirs, wow: &std::path::Path| { for _ in 0..3 { post(&api, d, wow) } calls(&m) };
+        want("both say Yes", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("paused", pass(&d, t.path()), &[]);
+        put(t.path(), "A", &sv(kind, "false", "Dax Holt"));
+        want("paused, A says No", pass(&d, t.path()), &["DELETE"]);
+        pause(&d, false);
+        want("B's again after the pause", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("paused again, A's No is done", pass(&d, t.path()), &[]);
+        let (t, d) = accounts(&[("A", &sv(kind, "false", "Dax Holt")), ("B", &sv(kind, "true", "Fay Holt"))]);
+        want("A never shared", pass(&d, t.path()), &["POST"]);
+        pause(&d, true);
+        want("A never shared, paused", pass(&d, t.path()), &[]);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// N-4: the site answers {"error": "<code>", "message": "<sentence>"} (server/app.js); the player read all of it as JSON. A page of the proxy in front of it is no sentence either
+#[test]
+fn a_refusal_reads_as_the_sites_sentence() {
+    let said = |status: u16, body: &'static str| Api::new(&mock(move |_| (status, json(body))).base, None).ratings(&serde_json::json!({})).unwrap_err().to_string();
+    assert_eq!(said(403, r#"{"error":"forbidden","message":"char must be one of your own characters in the guild"}"#), "HTTP 403: char must be one of your own characters in the guild");
+    assert_eq!(said(403, r#"{"error":{"code":"forbidden","message":"Not your guild character"}}"#), "HTTP 403: Not your guild character", "the older shape");
+    for (status, body, want) in [(400, r#"{"error":"wrong_realm"}"#, "HTTP 400: wrong_realm"), (502, "", "HTTP 502: Bad Gateway"), (502, "<html><h1>502</h1></html>", "HTTP 502: Bad Gateway"), (400, "bad", "HTTP 400: bad")] { assert_eq!(said(status, body), want) }
+    // nobody there: why, without the address
+    let away = Api::new("http://127.0.0.1:1", None);
+    let e = away.ratings(&serde_json::json!({})).unwrap_err().to_string();
+    assert!(e.contains("the guild site did not answer") && e.contains("refused") && !e.contains("127.0.0.1"), "{e}");
+    // the game stopped half-way through its file: what to do about it, not only what the parser missed
+    let (t, d) = accounts(&[("A", HALF)]);
+    let e = up::upload_file(&away, &d, &t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua"), &[]).unwrap_err().to_string();
+    assert!(e.contains("the next /reload or logout writes it again"), "{e}");
+}
+
+// N-4: "guild sync: install TorporSim" was all the window said when the game held the addon's folder (Windows). Here a backup that cannot be removed stands in the way
+#[cfg(unix)]
+#[test]
+fn a_guild_addon_that_cannot_be_replaced_says_why() {
+    let zip = make_zip(&[("TorporSim_Guild/TorporSim_Guild.toc", "v1")]);
+    let m = mock(move |r| if r.1.ends_with("/version") { (200, json(r#"{"build":"b1"}"#)) } else { (200, zip.clone()) });
+    let t = tempfile::tempdir().unwrap();
+    let ad = t.path().join("AddOns");
+    let held = ad.join("TorporSim_Guild.bak/Media");
+    fs::create_dir_all(&held).unwrap();
+    fs::write(held.join("a.tga"), "x").unwrap();
+    let mode = |m| fs::set_permissions(&held, std::os::unix::fs::PermissionsExt::from_mode(m));
+    mode(0o555).unwrap();
+    let r = down::sync_guild(&Api::new(&m.base, Some("t".into())), &Dirs::under(t.path()), &ad, &[]);
+    let _ = mode(0o755); // or the temporary folder could not be cleaned up (root has removed it: then there is nothing to say)
+    if let Err(e) = r { assert!(e.to_string().contains("TorporSim_Guild could not be replaced, close the game if it is open") && e.to_string().contains("os error"), "{e}") }
+}
+
+// P-2: a busy site (429, 5xx) or a lost connection does not end a link: the code is good until it expires. Any other refusal does
+#[test]
+fn a_link_waits_through_errors_that_pass() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let site = |answers: Vec<(u16, &'static str)>| {
+        let left = Mutex::new(answers.into_iter());
+        mock(move |r| if r.1.ends_with("/start") { (200, json(r#"{"code":"ABCD-EFGH","poll":"p","expiresIn":30}"#)) } else { let (c, b) = left.lock().unwrap().next().unwrap_or((200, r#"{"token":"tok"}"#)); (c, json(b)) })
+    };
+    let t = tempfile::tempdir().unwrap();
+    let link = |m: &Mock| run::link(&Dirs::under(t.path()), &Api::new(&m.base, None), |_| {}, Duration::from_millis(1));
+    let busy = (429, r#"{"error":"rate_limited","message":"Too many writes: wait a minute"}"#);
+    link(&site(vec![busy, busy, (503, ""), (202, "{}"), busy, busy, (502, "<html></html>")])).unwrap();
+    let e = link(&site(vec![(410, r#"{"error":"gone","message":"Unknown or expired code: start the link again"}"#)])).unwrap_err();
+    assert!(e.to_string().contains("Unknown or expired code"), "{e}");
+}
+
+// P-3: a No to "This is the guild bank character" was carried out again at every start of TorporSync, and emptied the bank page the member's laptop had filled
+#[test]
+fn a_no_to_the_guild_bank_is_carried_out_once_not_at_every_start() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let start = |d: &Dirs, wow: &std::path::Path| { // (what it sent is remembered in memory only)
+        let mut sent = Default::default();
+        for _ in 0..2 { torporsync::dues::post_bank(&api, d, wow); torporsync::guildbank::post_guildbank(&api, d, wow, &mut sent) }
+        let mut l = calls(&m);
+        l.sort();
+        l
+    };
+    let (gone, sent, dues) = ("DELETE /api/sync/guildbank", "POST /api/sync/guildbank", "POST /api/sync/treasury");
+    let (t, d) = accounts(&[("A", &shares("bankchar", "false", "Ann Stone"))]);
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![gone.to_string()], vec![]));
+    put(t.path(), "A", &shares("bankchar", "true", "Ann Stone"));
+    assert_eq!(start(&d, t.path()), [sent]);
+    put(t.path(), "A", &shares("bankchar", "false", "Ann Stone"));
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![gone.to_string()], vec![]), "a new Yes, a new No");
+    // a treasurer's account (bank log for the dues) that says No beside the bank character's: the mark of the dues is not the mark of the bank
+    let log = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["duesbank"] = true, ["bankchar"] = false }} }}, ["guildbank"] = {{ ["G-R"] = {{ ["log"] = {{ {{ ["t"] = {}, ["k"] = "deposit", ["who"] = "Bo Vale", ["a"] = 300000 }} }} }} }} }}"#, unix_now());
+    let (t, d) = accounts(&[("A", log.as_bytes()), ("B", &shares("bankchar", "true", "Bo Vale"))]);
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![sent.to_string(), dues.into()], vec![sent.to_string()]));
+    // a member no longer: said once as well
+    let m = mock(|_| (403, json("{}")));
+    let (t, d) = accounts(&[("A", &shares("bankchar", "false", "Ann Stone"))]);
+    for _ in 0..2 { torporsync::guildbank::post_guildbank(&Api::new(&m.base, Some("tok".into())), &d, t.path(), &mut Default::default()) }
+    assert_eq!(calls(&m), [gone]);
+}
+
+// ... and an update from 0.6.4, which noted that nowhere, is no new No. One that 0.6.4 did not carry out still counts: said after its last pass, or while the kind was paused
+#[test]
+fn a_bank_no_that_0_6_4_carried_out_is_not_repeated_by_the_update() {
+    use torporsync::config::{Config, LastRun, State};
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|_| (200, json("{}")));
+    for (what, said, pause, want) in [("before its last pass", 3600, false, 0), ("after its last pass", 0, false, 1), ("paused", 3600, true, 1)] {
+        let (t, d) = accounts(&[("A", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["bankchar"] = false } } }"#)]);
+        fs::File::options().write(true).open(t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(said)).unwrap();
+        d.save_state(&State { last_up: Some(LastRun { at: unix_now() - 60, ok: true, ..Default::default() }), ..Default::default() }).unwrap();
+        d.token_set("tok").unwrap();
+        d.save(&Config { api: Some(m.base.clone()), upload_veto: if pause { vec!["bankchar".into()] } else { vec![] }, ..Default::default() }).unwrap();
+        for _ in 0..2 { run::sync_once(&d, t.path()).unwrap() }
+        assert_eq!(calls(&m).iter().filter(|c| c.starts_with("DELETE")).count(), want, "{what}");
+    }
 }
