@@ -1364,7 +1364,7 @@ fn only_an_explicit_no_makes_the_server_forget() {
             let n = u.len();
             u.sort();
             u.dedup();
-            if n != u.len() && kind != "bankchar" { u.push("twice".into()) } // (the bank remembers in memory, this test's uploader forgets)
+            if n != u.len() { u.push("twice".into()) }
             u
         };
         let mut want = |what: &str, got: Vec<String>, ok: bool| if !ok { wrong.push(format!("{kind}, {what}: {got:?}")) };
@@ -1913,4 +1913,51 @@ fn a_guild_addon_that_cannot_be_replaced_says_why() {
     let r = down::sync_guild(&Api::new(&m.base, Some("t".into())), &Dirs::under(t.path()), &ad, &[]);
     let _ = mode(0o755); // or the temporary folder could not be cleaned up (root has removed it: then there is nothing to say)
     if let Err(e) = r { assert!(e.to_string().contains("TorporSim_Guild could not be replaced, close the game if it is open") && e.to_string().contains("os error"), "{e}") }
+}
+
+// P-3: a No to "This is the guild bank character" was carried out again at every start of TorporSync, and emptied the bank page the member's laptop had filled
+#[test]
+fn a_no_to_the_guild_bank_is_carried_out_once_not_at_every_start() {
+    let m = mock(|_| (200, json("{}")));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let start = |d: &Dirs, wow: &std::path::Path| { // (what it sent is remembered in memory only)
+        let mut sent = Default::default();
+        for _ in 0..2 { torporsync::dues::post_bank(&api, d, wow); torporsync::guildbank::post_guildbank(&api, d, wow, &mut sent) }
+        let mut l = calls(&m);
+        l.sort();
+        l
+    };
+    let (gone, sent, dues) = ("DELETE /api/sync/guildbank", "POST /api/sync/guildbank", "POST /api/sync/treasury");
+    let (t, d) = accounts(&[("A", &shares("bankchar", "false", "Ann Stone"))]);
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![gone.to_string()], vec![]));
+    put(t.path(), "A", &shares("bankchar", "true", "Ann Stone"));
+    assert_eq!(start(&d, t.path()), [sent]);
+    put(t.path(), "A", &shares("bankchar", "false", "Ann Stone"));
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![gone.to_string()], vec![]), "a new Yes, a new No");
+    // a treasurer's account (bank log for the dues) that says No beside the bank character's: the mark of the dues is not the mark of the bank
+    let log = format!(r#"TorporSimDB = {{ ["comms"] = {{ ["consent"] = {{ ["duesbank"] = true, ["bankchar"] = false }} }}, ["guildbank"] = {{ ["G-R"] = {{ ["log"] = {{ {{ ["t"] = {}, ["k"] = "deposit", ["who"] = "Bo Vale", ["a"] = 300000 }} }} }} }} }}"#, unix_now());
+    let (t, d) = accounts(&[("A", log.as_bytes()), ("B", &shares("bankchar", "true", "Bo Vale"))]);
+    assert_eq!((start(&d, t.path()), start(&d, t.path())), (vec![sent.to_string(), dues.into()], vec![sent.to_string()]));
+    // a member no longer: said once as well
+    let m = mock(|_| (403, json("{}")));
+    let (t, d) = accounts(&[("A", &shares("bankchar", "false", "Ann Stone"))]);
+    for _ in 0..2 { torporsync::guildbank::post_guildbank(&Api::new(&m.base, Some("tok".into())), &d, t.path(), &mut Default::default()) }
+    assert_eq!(calls(&m), [gone]);
+}
+
+// ... and an update from 0.6.4, which noted that nowhere, is no new No. One that 0.6.4 did not carry out still counts: said after its last pass, or while the kind was paused
+#[test]
+fn a_bank_no_that_0_6_4_carried_out_is_not_repeated_by_the_update() {
+    use torporsync::config::{Config, LastRun, State};
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let m = mock(|_| (200, json("{}")));
+    for (what, said, pause, want) in [("before its last pass", 3600, false, 0), ("after its last pass", 0, false, 1), ("paused", 3600, true, 1)] {
+        let (t, d) = accounts(&[("A", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["bankchar"] = false } } }"#)]);
+        fs::File::options().write(true).open(t.path().join("WTF/Account/A/SavedVariables/TorporSim.lua")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(said)).unwrap();
+        d.save_state(&State { last_up: Some(LastRun { at: unix_now() - 60, ok: true, ..Default::default() }), ..Default::default() }).unwrap();
+        d.token_set("tok").unwrap();
+        d.save(&Config { api: Some(m.base.clone()), upload_veto: if pause { vec!["bankchar".into()] } else { vec![] }, ..Default::default() }).unwrap();
+        for _ in 0..2 { run::sync_once(&d, t.path()).unwrap() }
+        assert_eq!(calls(&m).iter().filter(|c| c.starts_with("DELETE")).count(), want, "{what}");
+    }
 }

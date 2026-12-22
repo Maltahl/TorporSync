@@ -68,7 +68,7 @@ pub struct State {
     #[serde(default)]
     pub farm_sent: std::collections::HashMap<String, u64>, // farms.rs: per SavedVariables path the hash of the loot snapshot that went up, "forgot|<src>" = forgotten after a withdrawal
     #[serde(default)]
-    pub board_sent: std::collections::HashMap<String, u64>, // boards.rs: per "<kind>|<SavedVariables path>" the hash of the rows that went up, "forgot|<kind>|<src>" = forgotten after a withdrawal
+    pub board_sent: std::collections::HashMap<String, u64>, // boards.rs: per "<kind>|<SavedVariables path>" the hash of the rows that went up, "forgot|<kind>|<src>" = forgotten after a withdrawal; also dues.rs "bank|<path>", guildbank.rs "bankchar|<path>"
     #[serde(default)]
     pub route_sent: std::collections::HashMap<String, u64>, // routerec.rs: per SavedVariables path the hash of the staged runs that went up, "forgot|<src>" = forgotten after a withdrawal
     #[serde(default)]

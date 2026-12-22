@@ -177,6 +177,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
 pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
     let api = Api::new(&dirs.api(), Some(token));
+    let mut bank = crate::guildbank::start(dirs, wow);
     let mut upped = 0;
     let mut failed = false;
     let mut acked = vec![];
@@ -190,7 +191,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
     acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
     crate::prices::post_prices(&api, dirs, wow);
     crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
-    crate::guildbank::post_guildbank(&api, dirs, wow, &mut Default::default());
+    crate::guildbank::post_guildbank(&api, dirs, wow, &mut bank);
     crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
     crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
     crate::duels::post_duels(&api, dirs, wow); // PvP duel ladder: consent "pvpladder" only
@@ -222,7 +223,7 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     let pos = std::cell::RefCell::new(crate::positions::PosState::default());
     let cd = std::cell::RefCell::new(crate::profcd::CdState::default());
     let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
-    let bank = std::cell::RefCell::new(crate::guildbank::Sent::new());
+    let bank = std::cell::RefCell::new(crate::guildbank::start(dirs, wow));
     let go = |p: &Path| {
         let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
         // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua
