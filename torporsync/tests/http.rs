@@ -1754,6 +1754,47 @@ fn linking_again_revokes_the_old_token() {
 
 // ---------------------------------------------------------------- 0.6.5, review round 2
 
+// I-3: a price key without a realm ("-Alliance") is the realm most characters of that WoW account play on (AH.lua: TorporSimDB.ahHome), which need not be the guild's: TorporSync
+// says which one. And a book the site refuses for its realm went up again in full at every /reload
+#[test]
+fn prices_name_the_accounts_home_realm_and_a_refused_book_waits_for_a_new_scan() {
+    let m = mock(|r| if r.3.contains(r#""realm":"5003""#) { (400, json(r#"{"error":"wrong_realm","message":"Prices of another realm are not the guild's"}"#)) } else { (200, json("{}")) });
+    let api = Api::new(&m.base, Some("tok".into()));
+    let now = unix_now();
+    let sv = |home: &str, scans: &[u64]| format!(r#"TorporSimDB = {{ {home} ["comms"] = {{ ["consent"] = {{ ["prices"] = true }}, ["ver"] = {{ ["prices"] = 3 }} }},
+        ["ph"] = {{ ["ah"] = {{ ["-Alliance"] = {{ [2592] = {{ ["r"] = "{}", ["d"] = "{},2o,2p,2q,2p,4,3;" }} }}, ["6946-Alliance"] = {{ [2592] = {{ ["r"] = "{},2s,32,5,0;" }} }} }} }},
+        ["ah"] = {{ ["-Alliance"] = {{ ["full"] = true, ["at"] = {}, ["dist"] = {{ [2592] = {{ 10, 5 }} }} }} }} }}"#,
+        scans.iter().map(|s| format!("{},2s,32,5,0;", b36(now - s))).collect::<String>(), b36(now / 86400 - 5), b36(now - 600), now - scans.last().unwrap()).into_bytes();
+    // (what, realm, raw rows, daily rows) of every upload since the last look
+    let pass = |d: &Dirs, wow: &std::path::Path| {
+        torporsync::prices::post_prices(&api, d, wow);
+        let mut l: Vec<_> = m.log.lock().unwrap().drain(..).map(|r| { let v: serde_json::Value = serde_json::from_str(&r.3).unwrap(); let n = |k: &str| v[k].as_array().map_or(0, |a| a.len());
+            (format!("{}{}", r.1.rsplit('/').next().unwrap(), v["src"].as_str().map(|s| format!(" {s}")).unwrap_or_default()), v["realm"].as_str().unwrap().to_string(), n("raw"), n("daily")) }).collect();
+        l.sort();
+        l
+    };
+    let row = |what: &str, realm: &str, raw: usize, daily: usize| (what.to_string(), realm.to_string(), raw, daily);
+    // the home realm is another one: its scans, its ladders and the unnamed realm of another auction addon are refused, the alt on the guild's realm is not
+    let (t, d) = accounts(&[("A", &sv(r#"["ahHome"] = "5003","#, &[7200, 600]))]);
+    let dir = t.path().join("WTF/Account/A/SavedVariables");
+    fs::write(dir.join("Blackthornes_TS.lua"), format!(r#"BlackthornesTSDB = {{ ["prices"] = {{ ["UnknownRealm-Alliance"] = {{ [2589] = {{ ["min"] = 100, ["quantity"] = 5, ["seen"] = {} }} }} }} }}"#, now - 600)).unwrap();
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "5003", 0, 0), row("prices", "5003", 2, 1), row("prices", "6946", 1, 0), row("prices blackthornes", "5003", 0, 1)]);
+    assert!(pass(&d, t.path()).is_empty(), "nothing new: not asked again");
+    let file = dir.join("TorporSim.lua").display().to_string();
+    let mut marks: Vec<_> = d.load_state().price_marks.into_keys().map(|k| k.replace(&file, "F")).collect();
+    marks.sort();
+    assert_eq!(marks, ["F|6946|Alliance", "F||Alliance", "F||Alliance|blackthornes", "F||Alliance|ladder"], "the names of the marks are those of 0.6.4");
+    put(t.path(), "A", &sv(r#"["ahHome"] = "5003","#, &[7200, 600, 60]));
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "5003", 0, 0), row("prices", "5003", 1, 0)], "a new scan: only that one");
+    // the guild's realm is home: what 0.6.4 sent without a name is not sent again, the next scan names it
+    let (t, d) = accounts(&[("A", &sv("", &[7200, 600]))]);
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "", 0, 0), row("prices", "", 2, 1), row("prices", "6946", 1, 0)], "a TorporSim up to 4.28.3 does not say its home realm");
+    put(t.path(), "A", &sv(r#"["ahHome"] = "6946","#, &[7200, 600]));
+    assert!(pass(&d, t.path()).is_empty());
+    put(t.path(), "A", &sv(r#"["ahHome"] = "6946","#, &[7200, 600, 60]));
+    assert_eq!(pass(&d, t.path()), [row("ah-ladder", "6946", 0, 0), row("prices", "6946", 1, 0)]);
+}
+
 // N-4: the site answers {"error": "<code>", "message": "<sentence>"} (server/app.js); the player read all of it as JSON. A page of the proxy in front of it is no sentence either
 #[test]
 fn a_refusal_reads_as_the_sites_sentence() {
