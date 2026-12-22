@@ -82,10 +82,9 @@ fn unpack(bytes: &[u8], addons: &Path) -> Result<Vec<&'static str>> {
 /// true when a new build was installed
 pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) -> Result<bool> {
     let build = api::retry(delays, || api.guild_version())?;
-    let mut cfg = dirs.load();
     let target = addons.join(ADDON);
     let nested = NESTED.iter().any(|d| target.join(d).exists());
-    if cfg.guild_build.as_deref() == Some(&build) && target.is_dir() && !nested {
+    if dirs.load().guild_build.as_deref() == Some(&build) && target.is_dir() && !nested {
         return Ok(false);
     }
     let bytes = api::retry(delays, || api.guild_zip())?;
@@ -123,8 +122,7 @@ pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) ->
     if let Err(e) = crate::dues::restore(dirs, addons) { dirs.log(&format!("guild dues restore: {e}")) } // and my dues (17E)
     if let Err(e) = crate::lfg::restore(dirs, addons) { dirs.log(&format!("guild lfg restore: {e}")) } // and the downloaded guild LFG cards
     if let Err(e) = crate::ratings::restore(dirs, addons) { dirs.log(&format!("guild ratings restore: {e}")) } // and the guild's rating totals
-    cfg.guild_build = Some(build);
-    dirs.save(&cfg)?;
+    dirs.update_config(|c| c.guild_build = Some(build))?; // read again: the player may have changed a setting during the download
     Ok(true)
 }
 

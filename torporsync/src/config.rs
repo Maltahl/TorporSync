@@ -129,6 +129,15 @@ impl Dirs {
         fs::create_dir_all(&self.config)?;
         crate::fsx::write_atomic(&self.config.join("config.json"), serde_json::to_string_pretty(c)?.as_bytes())
     }
+    /// Read-modify-write config.json under one process-wide lock: the window and the sync threads both change it. -> the saved config
+    pub fn update_config(&self, f: impl FnOnce(&mut Config)) -> Result<Config> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.load();
+        f(&mut c);
+        self.save(&c)?;
+        Ok(c)
+    }
     pub fn load_state(&self) -> State {
         fs::read_to_string(self.data.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
@@ -218,5 +227,8 @@ mod tests {
         let c = Config { wow: Some("/x/ü".into()), ..Default::default() };
         d.save(&c).unwrap();
         assert_eq!(d.load().wow, c.wow);
+        // the window and the sync threads change it at the same time
+        std::thread::scope(|s| for i in 0..8 { let d = &d; s.spawn(move || d.update_config(|c| c.skip_chars.push(i.to_string())).unwrap()); });
+        assert_eq!((d.load().skip_chars.len(), d.load().wow), (8, c.wow));
     }
 }

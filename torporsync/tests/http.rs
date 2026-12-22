@@ -1448,3 +1448,26 @@ fn another_versions_folder_is_never_taken_for_forever() {
     d.save(&Config { wow: Some(t.path().join("usb/_forever_")), ..Default::default() }).unwrap();
     assert!(d.load().wow.is_some());
 }
+
+// review 14: a setting changed while the guild addon downloads (the zip takes minutes on a slow line) was undone when the download was noted
+#[test]
+fn a_setting_changed_during_the_guild_download_stays() {
+    let zip = make_zip(&[("TorporSim_Guild/TorporSim_Guild.toc", "v1")]);
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let ui = d.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/addon/guild/version" => (200, json(r#"{"build":"b1"}"#)),
+        "/api/addon/guild.zip" => {
+            let mut c = ui.load(); // "Pause on this computer" pressed meanwhile
+            c.upload_veto.push("prices".into());
+            ui.save(&c).unwrap();
+            (200, zip.clone())
+        }
+        _ => (404, vec![]),
+    });
+    let ad = t.path().join("AddOns");
+    fs::create_dir_all(&ad).unwrap();
+    assert!(down::sync_guild(&Api::new(&m.base, Some("t".into())), &d, &ad, &[]).unwrap());
+    assert_eq!((d.load().upload_veto, d.load().guild_build), (vec!["prices".to_string()], Some("b1".to_string())));
+}

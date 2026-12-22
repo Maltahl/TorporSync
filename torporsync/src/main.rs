@@ -65,15 +65,14 @@ enum Cmd {
 }
 
 fn wow(dirs: &Dirs, arg: &Option<PathBuf>) -> Result<PathBuf> {
-    let mut cfg = dirs.load();
+    let saved = dirs.load().wow;
     let found = match arg {
         Some(p) => Some(discover::resolve(p).ok_or_else(|| anyhow::anyhow!("{} has no _forever_/Interface/AddOns", p.display()))?),
-        None => cfg.wow.as_deref().and_then(discover::resolve).or_else(|| discover::find(discover::this_os(), &discover::Env::system())),
+        None => saved.as_deref().and_then(discover::resolve).or_else(|| discover::find(discover::this_os(), &discover::Env::system())),
     };
     let Some(f) = found else { bail!("WoW: Forever not found; pass --wow <folder>") };
-    if cfg.wow.as_ref() != Some(&f) {
-        cfg.wow = Some(f.clone());
-        dirs.save(&cfg)?;
+    if saved.as_ref() != Some(&f) {
+        dirs.update_config(|c| c.wow = Some(f.clone()))?;
     }
     Ok(f)
 }
@@ -228,10 +227,10 @@ fn main() -> Result<()> {
             if let Some(bad) = addons.iter().find(|a| !backup::valid_name(a)) {
                 bail!("{bad:?} is not an addon name (use the file name in WTF/Account/<account>/SavedVariables without .lua)");
             }
-            let mut cfg = dirs.load();
-            cfg.backup_addons.retain(|a| !forget.contains(a));
-            cfg.backup_addons = backup::picked(&[cfg.backup_addons, addons].concat()).split_off(1);
-            dirs.save(&cfg)?;
+            let cfg = dirs.update_config(|c| {
+                c.backup_addons.retain(|a| !forget.contains(a));
+                c.backup_addons = backup::picked(&[std::mem::take(&mut c.backup_addons), addons].concat()).split_off(1);
+            })?;
             let picked = backup::picked(&cfg.backup_addons);
             match backup::snapshot(&w, &dirs.backups(), &picked, now(), backup::game_running()?)? {
                 Some(id) => println!("Backed up {} ({}). Restore with: torporsync restore", picked.join(", "), backup::when(&id)),

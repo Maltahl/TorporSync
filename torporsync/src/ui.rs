@@ -534,9 +534,7 @@ impl Ui {
                 let (f, problems) = discover::validate(Path::new(&path), self.cfg().guild_build.as_deref());
                 let has_error = problems.iter().any(|p| p.level == "error");
                 if let (Some(f), false) = (&f, has_error) {
-                    let mut c = self.cfg();
-                    c.wow = Some(f.clone());
-                    self.dirs.save(&c).map_err(|e| Resp::err(500, &e.to_string()))?;
+                    self.dirs.update_config(|c| c.wow = Some(f.clone())).map_err(|e| Resp::err(500, &e.to_string()))?;
                     if let Err(e) = crate::inbox::install(&run::addons(f)) {
                         self.dirs.log(&format!("inbox addons: {e}"));
                     }
@@ -568,15 +566,13 @@ impl Ui {
                 if !site_ok(&api) {
                     return Err(bad("The site must start with https:// (http://127.0.0.1 and http://localhost are for testing)."));
                 }
-                let mut c = self.cfg();
-                if c.api.as_deref().unwrap_or(config::DEFAULT_API) != api {
+                if self.cfg().api.as_deref().unwrap_or(config::DEFAULT_API) != api {
                     if self.dirs.token_get().is_some() {
                         let _ = self.site_api().unlink();
                         self.dirs.token_clear();
                         self.restart_needed.store(self.started.load(Ordering::SeqCst), Ordering::SeqCst);
                     }
-                    c.api = Some(api.clone());
-                    self.dirs.save(&c).map_err(|e| Resp::err(500, &e.to_string()))?;
+                    self.dirs.update_config(|c| c.api = Some(api.clone())).map_err(|e| Resp::err(500, &e.to_string()))?;
                 }
                 Resp::ok(json!({ "ok": true, "site": api }))
             }
@@ -585,12 +581,12 @@ impl Ui {
                 let b = req.json()?;
                 let kind = b["kind"].as_str().filter(|k| config::UPLOAD_KINDS.contains(k)).ok_or_else(|| bad("Unknown upload kind."))?.to_string();
                 let on = b["on"].as_bool().ok_or_else(|| bad("on must be true or false"))?;
-                let mut c = self.cfg();
-                c.upload_veto.retain(|k| *k != kind);
-                if on {
-                    c.upload_veto.push(kind);
-                }
-                self.dirs.save(&c).map_err(|e| Resp::err(500, &e.to_string()))?;
+                let c = self.dirs.update_config(|c| {
+                    c.upload_veto.retain(|k| *k != kind);
+                    if on {
+                        c.upload_veto.push(kind);
+                    }
+                }).map_err(|e| Resp::err(500, &e.to_string()))?;
                 Resp::ok(json!({ "ok": true, "veto": c.upload_veto }))
             }
             ("GET", "/api/chars") => Resp::ok(self.chars_json()),
@@ -602,12 +598,12 @@ impl Ui {
                     return Err(bad("name, realm and skip are needed."));
                 }
                 let key = format!("{name}-{realm}");
-                let mut c = self.cfg();
-                c.skip_chars.retain(|k| *k != key);
-                if skip == Some(true) {
-                    c.skip_chars.push(key);
-                }
-                self.dirs.save(&c).map_err(|e| Resp::err(500, &e.to_string()))?;
+                self.dirs.update_config(|c| {
+                    c.skip_chars.retain(|k| *k != key);
+                    if skip == Some(true) {
+                        c.skip_chars.push(key);
+                    }
+                }).map_err(|e| Resp::err(500, &e.to_string()))?;
                 Resp::ok(json!({ "ok": true }))
             }
             ("GET", "/api/log") => {
@@ -953,21 +949,18 @@ pub struct Opts {
 
 /// The one saved or detected folder when nothing is saved yet (a single clean candidate is taken without asking).
 fn auto_pick_wow(dirs: &Dirs, arg: &Option<PathBuf>) {
-    let mut cfg = dirs.load();
     if let Some(p) = arg {
         if let (Some(f), pr) = discover::validate(p, None) && !pr.iter().any(|x| x.level == "error") {
-            cfg.wow = Some(f);
-            let _ = dirs.save(&cfg);
+            let _ = dirs.update_config(|c| c.wow = Some(f));
         }
         return;
     }
-    if cfg.wow.as_deref().and_then(discover::resolve).is_some() {
+    if dirs.load().wow.as_deref().and_then(discover::resolve).is_some() {
         return;
     }
     let found = discover::find_all(discover::this_os(), &discover::Env::system());
     if let [(p, _)] = found.as_slice() {
-        cfg.wow = Some(p.clone());
-        let _ = dirs.save(&cfg);
+        let _ = dirs.update_config(|c| c.wow = Some(p.clone()));
     }
 }
 
