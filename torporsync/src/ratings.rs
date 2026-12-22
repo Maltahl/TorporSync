@@ -71,7 +71,7 @@ pub fn read(text: &str, now: i64) -> Option<(bool, String, String, Vec<Value>)> 
     db.then_some((yes, me, main, out))
 }
 
-fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
+pub(crate) fn now_secs() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
 /// Send the shared ratings of every consenting SavedVariables file as ONE set (the server keeps one set per computer, so two WoW accounts must not replace
 /// each other's), when it changed; forget on the server once after an explicit No (up::withdrawn). Errors are logged, tried again next pass.

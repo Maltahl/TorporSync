@@ -37,13 +37,19 @@ pub fn post_signups(api: &Api, dirs: &Dirs, wow: &Path, st: &mut RunsState) {
             by_char.entry(c).or_default().push(j);
         }
     }
-    let mut dirty = false;
+    let (mut dirty, now) = (false, crate::ratings::now_secs());
     for (c, mut l) in by_char {
         l.truncate(MAX_SIGNUPS);
         let body: Vec<Value> = l.iter().map(|j| { let mut o = j.clone(); o.as_object_mut().map(|m| m.remove("key")); o }).collect();
         let refs: Vec<&Value> = body.iter().collect();
         match api.signups(&c, &refs) {
-            Ok(_) => { for j in &l { st.sent.insert(j["key"].as_str().unwrap_or_default().to_string(), j["at"].as_i64().unwrap_or(0)); } dirty = true }
+            // `unmatched`: a raid the site does not have under that title and time (moved, renamed, not there yet). The answer does not say which, so what has
+            // not begun is asked again with the next change of the file (the site keeps one sign-up per character)
+            Ok(v) => for j in &l {
+                if v["unmatched"].as_i64().unwrap_or(0) > 0 && j["start"].as_i64().unwrap_or(0) > now { continue }
+                st.sent.insert(j["key"].as_str().unwrap_or_default().to_string(), j["at"].as_i64().unwrap_or(0));
+                dirty = true;
+            },
             Err(e) => {
                 if e.to_string().contains("HTTP 403") { st.denied.insert(c.clone()); }
                 dirs.log(&format!("sign-up upload for {c} failed: {e}"));

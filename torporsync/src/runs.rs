@@ -191,6 +191,9 @@ fn run(x: &lua::Lv, podium: bool, fights: Option<&[&lua::Lv]>) -> Option<(i64, V
     if let Some(v) = opt(x.get("wipes"), |v| int(Some(v), 0, 999))? { j["wipes"] = json!(v) }
     if let Some(v) = opt(x.get("tier"), |v| s(Some(v), 6, false).filter(|v| ["gold", "silver", "bronze"].contains(&v.as_str())))? { j["tier"] = json!(v) }
     if let Some(c) = x.get("cds").and_then(cds) { j["cds"] = c }
+    // is it a full clear, and were deaths counted (`dk`, TorporSim 4.28.4 on; every older run says 0)? The site believes neither without being told
+    if let Some(n) = int(x.get("total"), 1, 60) { j["total"] = json!(n) }
+    for k in ["partial", "dk"] { if matches!(x.get(k), Some(lua::Lv::Bool(true))) { j[k] = json!(true) } }
     if podium { j["stats"] = json!(true) }
     if let Some(v) = opt(x.get("raid"), |v| if let lua::Lv::Bool(b) = v { Some(*b) } else { None })? { j["raid"] = json!(v) }
     if let Some(v) = opt(x.get("size"), |v| int(Some(v), 1, 40))? { j["size"] = json!(v) }
@@ -473,6 +476,10 @@ mod tests {
         let (c, r, tr) = runs_in(&t).remove(0);
         assert_eq!((c.as_str(), r[0].1["inst"].clone(), r[0].1["slots"][0]["award"]["desc"].clone()), ("Ann Stone-Stone", json!("36"), json!("")));
         assert_eq!((tr[0].1["inst"].clone(), tr[0].1["stat"].clone()), (json!("36"), json!("3.5")));
+        assert_eq!([&r[0].1["total"], &r[0].1["partial"], &r[0].1["dk"], &r[0].1["slots"][0]["role"]], [&json!(null), &json!(null), &json!(null), &json!(null)], "an older run does not say");
+        let new = runs_in(&t.replace("[\"bosses\"] = 6", "[\"bosses\"] = 6, [\"total\"] = 7, [\"partial\"] = true, [\"dk\"] = true").replace("[\"me\"] = true", "[\"me\"] = true, [\"role\"] = \"healer\""));
+        let n = &new[0].1[0].1;
+        assert_eq!([&n["total"], &n["partial"], &n["dk"], &n["slots"][0]["role"]], [&json!(7), &json!(true), &json!(true), &json!("healer")], "one boss of a dungeon is no record for it");
         assert_eq!(awards_in(&t)[0].1[0]["inst"], json!("36"));
         assert!(runs_in(&sv(&GOOD.replace("[\"inst\"] = \"dm\"", "[\"inst\"] = 36.5"))).is_empty(), "not an instance");
     }

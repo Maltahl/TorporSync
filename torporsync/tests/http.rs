@@ -484,6 +484,26 @@ fn positions_upload_only_when_changed_and_drop_invalid() {
     assert_eq!(m.log.lock().unwrap().len(), 2);
 }
 
+/// The site answers 200 with `unmatched` when no raid has that title and time (moved, renamed): such a sign-up stays open until the raid has begun
+#[test]
+fn a_signup_for_a_moved_raid_is_sent_again() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let known = Arc::new(Mutex::new(false));
+    let k = known.clone();
+    let m = mock(move |_| if *k.lock().unwrap() { (200, json(r#"{"stored":1,"unmatched":0}"#)) } else { (200, json(r#"{"stored":0,"unmatched":1}"#)) });
+    let sv = |start: u64| format!(r#"TorporSimDB = {{ ["signups"] = {{ {{ ["char"] = "Ann Stone-Stone", ["event"] = "Hyjal", ["start"] = {start}, ["status"] = "yes", ["role"] = "healer", ["at"] = {} }} }} }}"#, now - 9);
+    let (t, d, f) = trail_setup(&sv(now + 9000));
+    let api = Api::new(&m.base, Some("tok".into()));
+    let mut st = torporsync::runs::RunsState::load(&d);
+    let mut post = || { torporsync::signups::post_signups(&api, &d, t.path(), &mut st); m.log.lock().unwrap().len() };
+    assert_eq!((post(), post()), (1, 2), "not on the site yet: asked again");
+    *known.lock().unwrap() = true;
+    assert_eq!((post(), post()), (3, 3), "taken: once");
+    *known.lock().unwrap() = false;
+    fs::write(&f, sv(now - 60)).unwrap();
+    assert_eq!((post(), post()), (4, 4), "the raid has begun: no use");
+}
+
 fn runs_sv(n: usize, from: i64) -> String {
     let r: Vec<String> = (0..n).map(|i| format!(r#"{{ ["id"] = "dm-{w}", ["inst"] = "dm", ["title"] = "Deadmines", ["when"] = {w}, ["dur"] = 900, ["bosses"] = 6, ["deaths"] = 0, ["flawless"] = false, ["src"] = "ts", ["slots"] = {{ {{ ["name"] = "Ann Bo", ["class"] = "SHAMAN" }} }} }}"#, w = from + i as i64)).collect();
     format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-Bo"] = {{ ["runs"] = {{ {} }}, ["trophies"] = {{ {{ ["id"] = "t1", ["name"] = "Cup", ["when"] = 50 }} }} }} }} }}"#, r.join(", "))

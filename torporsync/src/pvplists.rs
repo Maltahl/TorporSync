@@ -73,9 +73,10 @@ pub fn read(text_: &str) -> Option<(bool, Value)> {
         yes = true;
         let p = v.get("pvplists");
         body = json!({ "kos": list_rows(p.and_then(|p| p.get("kos"))), "black": list_rows(p.and_then(|p| p.get("black"))), "bounties": bounty_rows(p.and_then(|p| p.get("bounty"))) });
+        let tally = |h: &lua::Lv, k: &str| h.get(k).map_or(Some(0), |v| int(Some(v))).filter(|n| (0..=1_000_000).contains(n)); // each counter is written with its first count
         if let Some(h) = p.and_then(|p| p.get("hunt"))
-            && let (Some(by), Some(kills), Some(seen)) = (h.get("by").and_then(|b| b.str()).map(up::short_name).filter(|s| ok_name(s)), int(h.get("kills")), int(h.get("seen")))
-            && (0..=1_000_000).contains(&kills) && (0..=1_000_000).contains(&seen)
+            && let (Some(by), Some(kills), Some(seen)) = (h.get("by").and_then(|b| b.str()).map(up::short_name).filter(|s| ok_name(s)), tally(h, "kills"), tally(h, "seen"))
+            && kills + seen > 0
         {
             body["hunt"] = json!({ "by": by, "kills": kills, "seen": seen });
         }
@@ -154,6 +155,13 @@ mod tests {
         assert_eq!(b["hunt"]["kills"], 4);
         let s = b.to_string();
         assert!(!s.contains("Westfall") && !s.contains("rivals") && !s.contains("nem"), "{s}");
+    }
+
+    #[test]
+    fn a_hunter_without_a_kill_is_on_the_list() {
+        let (_, b) = read(&SV.replace("kills = 4, ", "")).unwrap();
+        assert_eq!(b["hunt"], json!({ "by": "Ann Stone", "kills": 0, "seen": 9 }), "the addon writes `kills` with the first kill");
+        assert!(read(&SV.replace("kills = 4, seen = 9, ", "")).unwrap().1.get("hunt").is_none());
     }
 
     #[test]
