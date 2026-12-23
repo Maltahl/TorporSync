@@ -155,7 +155,7 @@ pub fn char_keys(text: &str) -> HashMap<String, String> {
 /// An export without its top-level "personal" block (UI pause of the "personal" kind)
 fn without_personal(j: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(j) {
-        Ok(mut v) if v.get("personal").is_some() => {
+        Ok(mut v) if v.get("personal").is_some_and(|p| p.get("off").is_none()) => { // { off = when }: a No, that counts
             v.as_object_mut().map(|o| o.remove("personal"));
             serde_json::to_string(&v).unwrap_or_else(|_| j.to_string())
         }

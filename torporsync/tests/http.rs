@@ -2084,3 +2084,62 @@ fn a_bank_no_that_0_6_4_carried_out_is_not_repeated_by_the_update() {
         assert_eq!(calls(&m).iter().filter(|c| c.starts_with("DELETE")).count(), want, "{what}");
     }
 }
+
+// ---- the last review of 0.6.5
+#[test]
+fn two_installs_at_the_same_time_leave_a_whole_addon() {
+    const N: usize = 600;
+    let body = "x".repeat(40_000);
+    let names: Vec<String> = (0..N).map(|i| format!("TorporSim/f{i:04}.lua")).collect();
+    let z = make_zip(&names.iter().map(|n| (n.as_str(), body.as_str())).chain([("TorporSim_Guild/TorporSim_Guild.toc", "g")]).collect::<Vec<_>>());
+    let m = mock(move |r| match r.1.as_str() { "/api/addon/guild/version" => (200, br#"{"build":"b1"}"#.to_vec()), "/api/addon/guild.zip" => (200, z.clone()), _ => (404, vec![]) });
+    let mut wrong = vec![];
+    for lag in [0u64, 30, 60, 100, 150, 250, 400] { // how much later the player clicks
+        let t = tempfile::tempdir().unwrap();
+        let (d, ad) = (Dirs::under(t.path()), t.path().join("AddOns"));
+        fs::create_dir_all(&ad).unwrap();
+        std::thread::scope(|s| for w in [0, lag] {
+            let (d, ad, base) = (&d, &ad, &m.base);
+            s.spawn(move || { std::thread::sleep(Duration::from_millis(w)); let _ = down::sync_guild(&Api::new(base, Some("t".into())), d, ad, &[]); });
+        });
+        let have = fs::read_dir(ad.join("TorporSim")).map_or(0, |r| r.count());
+        let again = down::sync_guild(&Api::new(&m.base, Some("t".into())), &d, &ad, &[]).unwrap(); // the next check
+        let after = fs::read_dir(ad.join("TorporSim")).map_or(0, |r| r.count());
+        if have != N || after != N { wrong.push(format!("{lag} ms apart: {have} of {N} files, the next check installs again: {again}, then {after}")) }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn runs_that_0_6_4_left_out_go_up_after_the_update() {
+    let m = mock(|_| (200, b"{}".to_vec()));
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    let sv = t.path().join("WTF/Account/A/SavedVariables"); fs::create_dir_all(&sv).unwrap();
+    let run = |inst: &str, title: &str, when: i64| format!(r#"{{ ["id"] = "x-{when}", ["inst"] = {inst}, ["title"] = "{title}", ["when"] = {when}, ["dur"] = 900, ["bosses"] = 6, ["deaths"] = 0, ["flawless"] = false, ["src"] = "ts", ["slots"] = {{ {{ ["name"] = "Ann Stone", ["class"] = "PRIEST" }} }} }}"#);
+    fs::write(sv.join("TorporSim.lua"), format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann Stone-Stone"] = {{ ["runs"] = {{ {}, {}, {} }} }} }} }}"#,
+        run("36", "The Deadmines", 1_797_000_000), run("389", "Ragefire Chasm", 1_797_100_000), run("\"189:Armory\"", "Scarlet Monastery: Armory", 1_797_200_000))).unwrap();
+    // what 0.6.4 leaves: it took the wing only (`inst` is text there) and noted its time
+    fs::create_dir_all(&d.data).unwrap();
+    fs::write(d.data.join("runs.json"), r#"{"Ann Stone-Stone":1797200000}"#).unwrap();
+    let api = Api::new(&m.base, Some("t".into()));
+    let go = || { torporsync::runs::post_runs(&api, &d, t.path(), &mut torporsync::runs::RunsState::load(&d)); let mut l: Vec<String> = vec![]; for r in m.log.lock().unwrap().drain(..) { let v: serde_json::Value = serde_json::from_str(&r.3).unwrap(); for x in v["runs"].as_array().unwrap() { l.push(x["title"].as_str().unwrap().into()) } } l };
+    let l = go();
+    assert!(l.contains(&"The Deadmines".to_string()) && l.contains(&"Ragefire Chasm".to_string()), "{l:?}");
+    assert_eq!(go(), Vec::<String>::new(), "once");
+}
+
+#[test]
+fn a_no_to_personal_data_counts_while_it_is_paused() {
+    let m = mock(|_| (200, b"{}".to_vec()));
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs::under(t.path());
+    d.save(&torporsync::config::Config { upload_veto: vec!["personal".into()], ..Default::default() }).unwrap();
+    let f = t.path().join("TorporSim.lua");
+    let api = Api::new(&m.base, Some("t".into()));
+    let sent = |p: &str| { fs::write(&f, format!(r#"TorporSimDB = {{ ["chars"] = {{ ["Ann-R"] = {{ ["charJson"] = "{{\"name\":\"Ann\",\"personal\":{p}}}" }} }} }}"#)).unwrap(); up::upload_file(&api, &d, &f, &[]).unwrap();
+        let r = m.log.lock().unwrap().pop().unwrap(); let v: serde_json::Value = serde_json::from_str(&r.3).unwrap(); let s = v["string"].as_str().unwrap().split(':').nth(1).unwrap().split('.').next().unwrap().to_string();
+        String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).unwrap()).unwrap() };
+    assert!(!sent(r#"{\"money\":5}"#).contains("money"), "paused: nothing personal goes up");
+    assert!(sent(r#"{\"off\":1797000000}"#).contains("\"off\":1797000000"), "the No does");
+}

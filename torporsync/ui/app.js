@@ -105,7 +105,7 @@ function poll(fn, ms) {
 
 // linked again while it runs: what syncs still has the old link, and the site refuses that one. Also on the Account page, where the player is then
 const restart = (s) => s.restart_needed ? [h("div", { class: "card rail bad" }, h("p", { class: "state", text: "Restart TorporSync" }),
-  h("p", { text: "You linked this computer again while TorporSync was running. Close TorporSync and open it again: until then nothing syncs by itself." }))] : [];
+  h("p", { text: "You linked this computer again, or chose another game folder, while TorporSync was running. Close TorporSync and open it again: the new one counts from then on." }))] : [];
 
 // ---------------------------------------------------------------- Status
 

@@ -537,6 +537,7 @@ impl Ui {
                 let (f, problems) = discover::validate(Path::new(&path), self.cfg().guild_build.as_deref());
                 let has_error = problems.iter().any(|p| p.level == "error");
                 if let (Some(f), false) = (&f, has_error) {
+                    if self.started.load(Ordering::SeqCst) && self.wow().as_ref() != Some(f) { self.restart_needed.store(true, Ordering::SeqCst) } // the running threads hold the old folder
                     self.dirs.update_config(|c| c.wow = Some(f.clone())).map_err(unsaved)?;
                     if let Err(e) = crate::inbox::install(&run::addons(f)) {
                         self.dirs.log(&format!("inbox addons: {e}"));

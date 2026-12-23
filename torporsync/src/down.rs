@@ -81,6 +81,8 @@ fn unpack(bytes: &[u8], addons: &Path) -> Result<Vec<&'static str>> {
 
 /// true when a new build was installed
 pub fn sync_guild(api: &Api, dirs: &Dirs, addons: &Path, delays: &[Duration]) -> Result<bool> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // the loop, "Sync now" and "Update guild addon now" unpack into the same <folder>.new: the second one waits, then finds the build installed
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let build = api::retry(delays, || api.guild_version())?;
     let target = addons.join(ADDON);
     let nested = NESTED.iter().any(|d| target.join(d).exists());

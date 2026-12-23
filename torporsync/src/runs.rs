@@ -21,7 +21,9 @@ pub struct RunsState {
 
 impl RunsState {
     pub fn load(dirs: &Dirs) -> RunsState {
-        let sent = std::fs::read_to_string(dirs.data.join("runs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut sent: HashMap<String, i64> = std::fs::read_to_string(dirs.data.join("runs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // up to 0.6.4 a run or trophy whose instance is a number was left out, but one of a wing ("189:Armory") went up and moved the mark past it: runs and trophies once more (the site joins what it has)
+        if sent.insert("v".into(), 65).is_none() { sent.retain(|k, _| k == "v" || k.contains("#a#") || k.contains("#s#") || k.ends_with("#r")) }
         RunsState { sent, denied: HashSet::new() }
     }
     pub(crate) fn save(&self, dirs: &Dirs) {
@@ -212,7 +214,8 @@ fn run(x: &lua::Lv, podium: bool, fights: Option<&[&lua::Lv]>) -> Option<(i64, V
         }
         if let Some(l) = fights {
             let start = j.get("start").and_then(|v| v.as_i64()).unwrap_or(when - j["dur"].as_i64().unwrap_or(0));
-            let r = replays_in(l, start, when);
+            // left: when the player walked out (TorporSim 4.28.4: `when` is the last boss that fell). The wipes after it are the run's too
+            let r = replays_in(l, start, when.max(int(x.get("left"), 1, i64::MAX >> 11).unwrap_or(0)));
             if !r.is_empty() { j["replays"] = json!(r) }
         }
     }
@@ -567,6 +570,9 @@ mod tests {
         assert!(runs_in(&file(r#"["consent"] = { ["podium"] = false }, ["ver"] = { ["podium"] = 2 }"#))[0].1[0].1.get("replays").is_none());
         let solo = runs_in(&file(r#"["consent"] = { ["podium"] = true }, ["ver"] = { ["podium"] = 2 }"#).replace("[\"guild\"] = true,", ""));
         assert!(solo[0].1[0].1.get("replays").is_none(), "only guild runs");
+        // the last boss fell at 900, the player left at 100000: the wipes in between are the run's
+        let late = runs_in(&file(r#"["consent"] = { ["podium"] = true }, ["ver"] = { ["podium"] = 2 }"#).replace("[\"when\"] = 900", "[\"when\"] = 900, [\"left\"] = 100000"));
+        assert_eq!(late[0].1[0].1["replays"].as_array().unwrap().len(), 2);
     }
 
     #[test]

@@ -115,6 +115,7 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
                 next += period; // fixed cadence: a slow sync never drifts the deadline
                 let now = Instant::now();
                 if next > now { thread::sleep(next - now); } else { next = now; }
+                after_a_silence(&dirs); // it slept for a month with TorporSync running
             }
         }));
     }
@@ -230,6 +231,7 @@ pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
 }
 
 fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
+    while !wow.join("WTF/Account").is_dir() { thread::sleep(Duration::from_secs(5)) } // the game makes it at the first login
     let last_activity = std::cell::Cell::new(None);
     let trail = std::cell::RefCell::new(crate::trail::TrailState::load(dirs));
     let journey = std::cell::RefCell::new(crate::journey::JourneyState::load(dirs));
