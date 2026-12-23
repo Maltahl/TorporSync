@@ -1,23 +1,23 @@
 //! Journey up-sync: TorporSimDB.chars["Name-Realm"].journey.events -> POST /api/sync/journey, only events newer than the last uploaded `t`.
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, path::Path};
+use std::{collections::HashMap, path::Path};
 
 pub const MAX_EVENTS: usize = 500;
 pub const MAX_BYTES: usize = 900 * 1024;
 const KINDS: [&str; 8] = ["zone", "level", "death", "boss", "dungeon", "rep", "profession", "mount"];
 
-/// Newest uploaded `t` per character (persisted in data/journey.json) + characters the server refused this session.
+/// Newest uploaded `t` per character (persisted in data/journey.json) + characters the server refused (up::Denied).
 #[derive(Default)]
 pub struct JourneyState {
     pub sent: HashMap<String, i64>,
-    pub denied: HashSet<String>,
+    pub denied: up::Denied,
 }
 
 impl JourneyState {
     pub fn load(dirs: &Dirs) -> JourneyState {
         let sent = std::fs::read_to_string(dirs.data.join("journey.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        JourneyState { sent, denied: HashSet::new() }
+        JourneyState { sent, denied: up::Denied::default() }
     }
     fn save(&self, dirs: &Dirs) {
         let r = std::fs::create_dir_all(&dirs.data).map_err(anyhow::Error::from).and_then(|_| crate::fsx::write_atomic(&dirs.data.join("journey.json"), serde_json::to_string(&self.sent)?.as_bytes()));

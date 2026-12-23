@@ -7,16 +7,16 @@
 //! a track of someone outside the guild goes up as "Non-guild <Class>".
 use crate::{api::Api, config::Dirs, lua, up};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, path::Path};
+use std::{collections::HashMap, path::Path};
 
 pub const MAX_RUNS: usize = 200;
 pub const MAX_BYTES: usize = 900 * 1024;
 
-/// Newest uploaded `when` per character (runs) and per "char#t" (trophies), persisted in data/runs.json, + characters the server refused this session.
+/// Newest uploaded `when` per character (runs) and per "char#t" (trophies), persisted in data/runs.json, + characters the server refused (up::Denied).
 #[derive(Default)]
 pub struct RunsState {
     pub sent: HashMap<String, i64>,
-    pub denied: HashSet<String>,
+    pub denied: up::Denied,
 }
 
 impl RunsState {
@@ -24,7 +24,7 @@ impl RunsState {
         let mut sent: HashMap<String, i64> = std::fs::read_to_string(dirs.data.join("runs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         // up to 0.6.4 a run or trophy whose instance is a number was left out, but one of a wing ("189:Armory") went up and moved the mark past it: runs and trophies once more (the site joins what it has)
         if sent.insert("v".into(), 65).is_none() { sent.retain(|k, _| k == "v" || k.contains("#a#") || k.contains("#s#") || k.ends_with("#r")) }
-        RunsState { sent, denied: HashSet::new() }
+        RunsState { sent, denied: up::Denied::default() }
     }
     pub(crate) fn save(&self, dirs: &Dirs) {
         let r = std::fs::create_dir_all(&dirs.data).map_err(anyhow::Error::from).and_then(|_| crate::fsx::write_atomic(&dirs.data.join("runs.json"), serde_json::to_string(&self.sent)?.as_bytes()));

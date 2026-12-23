@@ -152,6 +152,24 @@ pub fn char_keys(text: &str) -> HashMap<String, String> {
     out
 }
 
+/// Characters the site refused (HTTP 403, a route it does not have): not asked for three hours, then once more. The player may have joined the guild since, or
+/// the site was updated while TorporSync ran: it runs for weeks
+#[derive(Default)]
+pub struct Denied(std::collections::HashMap<String, std::time::Instant>);
+impl Denied {
+    pub const FOR: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+    pub fn insert(&mut self, c: String) { self.0.insert(c, std::time::Instant::now()); }
+    pub fn contains(&self, c: &str) -> bool { self.at(c, std::time::Instant::now()) }
+    fn at(&self, c: &str, now: std::time::Instant) -> bool { self.0.get(c).is_some_and(|t| now.duration_since(*t) < Self::FOR) }
+}
+#[test]
+fn a_refused_character_is_asked_again_after_three_hours() {
+    let mut d = Denied::default();
+    d.insert("Ann".into());
+    let now = std::time::Instant::now();
+    assert!(d.contains("Ann") && !d.contains("Bo") && d.at("Ann", now + Denied::FOR / 2) && !d.at("Ann", now + Denied::FOR));
+}
+
 /// An export without its top-level "personal" block (UI pause of the "personal" kind)
 fn without_personal(j: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(j) {

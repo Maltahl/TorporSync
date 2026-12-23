@@ -12,19 +12,19 @@ pub const MAX_BYTES: usize = 900 * 1024;
 pub const MAX_EVENTS: usize = 500;
 const MAX_D: usize = 61440;
 
-/// Uploaded `d` length per "char|s|m" (persisted in data/trail.json) + characters the server refused this session (a 404 on the forget
+/// Uploaded `d` length per "char|s|m" (persisted in data/trail.json) + characters the server refused (up::Denied) (a 404 on the forget
 /// route included) + whether a 429 on a forget was logged this session.
 #[derive(Default)]
 pub struct TrailState {
     pub sent: HashMap<String, usize>,
-    pub denied: HashSet<String>,
+    pub denied: up::Denied,
     pub busy_logged: bool,
 }
 
 impl TrailState {
     pub fn load(dirs: &Dirs) -> TrailState {
         let sent = std::fs::read_to_string(dirs.data.join("trail.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        TrailState { sent, denied: HashSet::new(), busy_logged: false }
+        TrailState { sent, denied: up::Denied::default(), busy_logged: false }
     }
     fn save(&self, dirs: &Dirs) {
         let r = std::fs::create_dir_all(&dirs.data).map_err(anyhow::Error::from).and_then(|_| crate::fsx::write_atomic(&dirs.data.join("trail.json"), serde_json::to_string(&self.sent)?.as_bytes()));
