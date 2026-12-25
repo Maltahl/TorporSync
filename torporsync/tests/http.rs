@@ -1544,6 +1544,11 @@ fn farm_loot_stays_under_the_sites_body_cap() {
 // review 8: a body the site refuses as too big is refused every time: it goes out once, the Status screen says so, and a changed one is tried again
 #[test]
 fn a_413_is_given_up_and_said() {
+    // in a process of its own: "Latest errors" is one list of ten for every test in here, and another test's errors push this one's line out
+    if std::env::var_os("TS_ALONE").is_none() {
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "a_413_is_given_up_and_said"]).env("TS_ALONE", "1").output().unwrap();
+        return assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
     let m = mock(|r| if r.0 == "POST" { (413, vec![]) } else { (200, json("{}")) });
     let api = Api::new(&m.base, Some("tok".into()));
     let now = unix_now();
