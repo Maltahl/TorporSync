@@ -1745,6 +1745,16 @@ fn a_no_counts_while_the_kind_is_paused() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The folder was last changed five minutes ago. Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, and FILE_WRITE_ATTRIBUTES is what sets its time
+fn five_minutes_old(dir: &std::path::Path) {
+    let mut o = fs::OpenOptions::new();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(std::os::windows::fs::OpenOptionsExt::access_mode(&mut o, 0x100), 0x0200_0000);
+    #[cfg(not(windows))]
+    o.read(true);
+    o.open(dir).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(300)).unwrap();
+}
+
 // I7: an empty TorporSim.lua, or only TorporSim.lua.bak, is a file the game is writing (or crashed on), not an account that shares nothing
 #[test]
 fn an_empty_or_missing_file_costs_nobody_their_ratings() {
@@ -1764,7 +1774,7 @@ fn an_empty_or_missing_file_costs_nobody_their_ratings() {
     // ... nor is it the end of a No in the other account: two minutes later nobody is writing any more
     put(t.path(), "B", br#"TorporSimDB = { ["comms"] = { ["consent"] = { ["ratings"] = false } } }"#);
     assert_eq!(post(), 0);
-    fs::File::open(f.parent().unwrap()).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(300)).unwrap();
+    five_minutes_old(f.parent().unwrap());
     assert_eq!(post(), 1, "the No counts");
     fs::remove_file(f.with_extension("lua.bak")).unwrap();
     put(t.path(), "B", &sv("Fay Holt", "Bo Vale"));
@@ -1924,8 +1934,9 @@ fn prices_name_the_accounts_home_realm_and_a_refused_book_waits_for_a_new_scan()
     fs::write(dir.join("Blackthornes_TS.lua"), format!(r#"BlackthornesTSDB = {{ ["prices"] = {{ ["UnknownRealm-Alliance"] = {{ [2589] = {{ ["min"] = 100, ["quantity"] = 5, ["seen"] = {} }} }} }} }}"#, now - 600)).unwrap();
     assert_eq!(pass(&d, t.path()), [row("ah-ladder", "5003", 0, 0), row("prices", "5003", 2, 1), row("prices", "6946", 1, 0), row("prices blackthornes", "5003", 0, 1)]);
     assert!(pass(&d, t.path()).is_empty(), "nothing new: not asked again");
-    let file = dir.join("TorporSim.lua").display().to_string();
-    let mut marks: Vec<_> = d.load_state().price_marks.into_keys().map(|k| k.replace(&file, "F")).collect();
+    let slash = |s: &str| s.replace('\\', "/"); // Windows
+    let file = slash(&dir.join("TorporSim.lua").display().to_string());
+    let mut marks: Vec<_> = d.load_state().price_marks.into_keys().map(|k| slash(&k).replace(&file, "F")).collect();
     marks.sort();
     assert_eq!(marks, ["F|6946|Alliance", "F||Alliance", "F||Alliance|blackthornes", "F||Alliance|ladder"], "the names of the marks are those of 0.6.4");
     put(t.path(), "A", &sv(r#"["ahHome"] = "5003","#, &[7200, 600, 60]));
