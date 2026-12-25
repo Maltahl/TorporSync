@@ -180,6 +180,8 @@ impl Up {
     }
     /// Everything that rides in the SavedVariables files, once: the exports of `files` and every outbox. -> exports sent
     fn pass(&mut self, api: &Api, dirs: &Dirs, wow: &Path, files: &[PathBuf]) -> usize {
+        static ONE: Mutex<()> = Mutex::new(()); // the loop's and the window's "Sync now" one after the other: they read and write the same notes of what was sent
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let _once = crate::lua::keep();
         let mut acked = crate::orders::post_orders(api, dirs, wow, &mut self.orders);
         // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua

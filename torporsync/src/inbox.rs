@@ -135,7 +135,7 @@ pub fn observe_session(addons: &Path, st: &mut State, sid: &str) -> Result<bool>
         return Ok(false);
     }
     st.asks.clear();
-    for n in std::mem::take(&mut st.used_slots) {
+    for n in std::mem::take(&mut st.used_slots).into_iter().filter(|n| *n <= ANSWERS) { // 0.6 used all 60
         if addons.join(slot_name(n)).is_dir() {
             fsx::write_atomic(&slot_file(addons, n), empty(n).as_bytes())?;
         }

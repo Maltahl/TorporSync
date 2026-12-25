@@ -49,7 +49,9 @@ pub type File = Arc<Vec<(String, Lv)>>;
 /// While one of these is held, a text that was parsed is not parsed again: one pass over the outboxes asks for the same SavedVariables (26 MB on the owner's computer) some
 /// thirty times, a quarter of a second each, while the game loads. The last one to go frees what was kept.
 pub struct Keep(());
-type Kept = (usize, Vec<(String, File)>);
+type Kept = (usize, Vec<(String, Result<File, String>)>);
+/// characters of text kept at most (the tables made of them take about four times as much)
+const KEEP: usize = 64 << 20;
 fn kept() -> MutexGuard<'static, Kept> {
     static KEPT: Mutex<Kept> = Mutex::new((0, vec![]));
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
@@ -64,14 +66,14 @@ impl Drop for Keep {
 }
 
 pub fn parse_file(text: &str) -> Result<File> {
-    if let Some((_, f)) = kept().1.iter().find(|(t, _)| t == text) { return Ok(f.clone()) }
-    let f = Arc::new(parse(text)?);
+    if let Some((_, f)) = kept().1.iter().find(|(t, _)| t == text) { return f.clone().map_err(anyhow::Error::msg) }
+    let f = parse(text).map(Arc::new);
     let mut k = kept();
     if k.0 > 0 && text.len() > 1 << 16 { // a small text is parsed as fast as it is compared
-        if k.1.len() == 4 { k.1.remove(0); }
-        k.1.push((text.into(), f.clone()));
+        while !k.1.is_empty() && k.1.iter().map(|x| x.0.len()).sum::<usize>() + text.len() > KEEP { drop(k.1.remove(0)) }
+        k.1.push((text.into(), f.as_ref().map(Arc::clone).map_err(|e| e.to_string())));
     }
-    Ok(f)
+    f
 }
 
 fn parse(text: &str) -> Result<Vec<(String, Lv)>> {
@@ -246,7 +248,9 @@ mod tests {
         }
         assert!(twice(&a), "still inside the first");
         assert_eq!(parse_file(&b).unwrap()[0].1.get("a"), Some(&Lv::Num(2.0)), "never the other one's");
-        assert!(parse_file("TorporSimDB = { broken").is_err());
+        let cut = &a[..a.len() - 2];
+        let e = parse_file(cut).unwrap_err().to_string();
+        assert!(kept().1.iter().any(|(t, f)| t == cut && f.is_err()) && parse_file(cut).unwrap_err().to_string() == e, "a file the game is half-way through writing as well: {e}");
         let weak = Arc::downgrade(&parse_file(&a).unwrap());
         drop(one);
         assert!(weak.upgrade().is_none() && !twice(&a), "freed at the end");

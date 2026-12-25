@@ -9,6 +9,9 @@ use std::path::Path;
 /// (the global a file sets, the file in TorporSim_Guild); the addon takes no other name (Live.lua PARTS)
 const PARTS: [(&str, &str); 6] = [("TorporSimSync", "Sync.lua"), ("TorporSimGuildLfg", lfg::FILE), ("TorporSimWants", wants::FILE), ("TorporSimRatings", ratings::FILE), ("TorporSimDues", dues::FILE), ("TorporSimPriceNow", prices::NOW)];
 
+/// The inbox addons that carry it (John's answers have the ones before)
+const LIVE: std::ops::RangeInclusive<u8> = inbox::ANSWERS + 1..=inbox::SLOTS;
+
 /// Write the slots when there is something new in them, or `always`: after a /reload the game wants to hear that nothing changed, too. -> written
 pub fn push(addons: &Path, always: bool) -> Result<bool> {
     if !addons.join(inbox::slot_name(inbox::SLOTS)).is_dir() { return Ok(false) } // inbox::install makes them when TorporSync starts
@@ -20,11 +23,11 @@ pub fn push(addons: &Path, always: bool) -> Result<bool> {
     }
     if !body.starts_with(PARTS[0].0) { return Ok(false) }
     let text = |n| format!("{} = {{ live = 1,\n{body}}}\n", inbox::slot_name(n).replace('_', ""));
-    // the same but for Sync.lua's own time is no news
-    let news = |t: &str| t.split_once(" ts = ").map(|(a, b)| format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit())));
-    if !always && std::fs::read_to_string(inbox::slot_file(addons, inbox::SLOTS)).is_ok_and(|old| news(&old) == news(&text(inbox::SLOTS))) { return Ok(false) }
+    // every part says when the site was asked ("at", Sync.lua "ts"): a new time alone is no news. All of them are looked at: one may have been in use the last time
+    let news = |t: &str| ["at", "ts"].iter().fold(t.to_string(), |t, k| t.split(&format!(" {k} = ")).map(|x| x.trim_start_matches(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join("="));
+    if !always && LIVE.into_iter().all(|n| std::fs::read_to_string(inbox::slot_file(addons, n)).is_ok_and(|old| news(&old) == news(&text(n)))) { return Ok(false) }
     let mut r = Ok(true);
-    for n in inbox::ANSWERS + 1..=inbox::SLOTS {
+    for n in LIVE {
         // one the game reads this very moment (Windows keeps such a file) does not cost the others
         if let Err(e) = fsx::write_atomic(&inbox::slot_file(addons, n), text(n).as_bytes()) { r = Err(e) }
     }

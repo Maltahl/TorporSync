@@ -2266,6 +2266,12 @@ fn the_live_slots_are_written_when_something_is_new() {
     assert!(!push(false));
     fs::write(guild.join("Wants.lua"), "TorporSimWants = { at = 1, items = {} }\n").unwrap();
     assert!(push(false) && lua_of(&f).unwrap().get("TorporSimWants").is_some());
+    fs::write(guild.join("Wants.lua"), "TorporSimWants = { at = 600, items = {} }\n").unwrap(); // the site stamps every answer with its time
+    assert!(!push(false), "asked again ten minutes later: nothing new");
+    fs::write(ad.join("TorporSim_Inbox55/Inbox.lua"), "TorporSimInbox55 = { live = 1 }\n").unwrap(); // the game had this one open the last time
+    assert!(push(false) && lua_of(&ad.join("TorporSim_Inbox55/Inbox.lua")).unwrap().get("TorporSimWants").is_some());
+    fs::write(guild.join("Wants.lua"), "TorporSimWants = { at = 600, items = { [5] = { { n = \"Bo\" } } } }\n").unwrap();
+    assert!(push(false));
     let acked = lua_of(&f).unwrap().get("TorporSimSync").unwrap().get("acked").cloned();
     assert_eq!(acked, Some(torporsync::lua::Lv::Table(vec![(torporsync::lua::Lv::Num(1.0), torporsync::lua::Lv::Str("o.one".into()))])));
 }
