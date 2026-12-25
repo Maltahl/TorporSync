@@ -12,6 +12,10 @@ const PARTS: [(&str, &str); 6] = [("TorporSimSync", "Sync.lua"), ("TorporSimGuil
 /// The inbox addons that carry it (John's answers have the ones before)
 const LIVE: std::ops::RangeInclusive<u8> = inbox::ANSWERS + 1..=inbox::SLOTS;
 
+/// What stands before the time at which the site was asked, or this computer: at the head of a part, in Sync.lua, and in the two texts it holds (mylists.rs, me.rs). The time of
+/// a post in the LFG list is news.
+const CLOCKS: [&str; 5] = [" = { at = ", " = { syncer = true, ts = ", "\\\"now\\\":", "\\\"pc\\\":", "\\\"at\\\":"];
+
 /// Write the slots when there is something new in them, or `always`: after a /reload the game wants to hear that nothing changed, too. -> written
 pub fn push(addons: &Path, always: bool) -> Result<bool> {
     if !addons.join(inbox::slot_name(inbox::SLOTS)).is_dir() { return Ok(false) } // inbox::install makes them when TorporSync starts
@@ -23,8 +27,8 @@ pub fn push(addons: &Path, always: bool) -> Result<bool> {
     }
     if !body.starts_with(PARTS[0].0) { return Ok(false) }
     let text = |n| format!("{} = {{ live = 1,\n{body}}}\n", inbox::slot_name(n).replace('_', ""));
-    // every part says when the site was asked ("at", Sync.lua "ts"): a new time alone is no news. All of them are looked at: one may have been in use the last time
-    let news = |t: &str| ["at", "ts"].iter().fold(t.to_string(), |t, k| t.split(&format!(" {k} = ")).map(|x| x.trim_start_matches(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join("="));
+    // a new time alone is no news. All of the slots are looked at: one may have been in use the last time
+    let news = |t: &str| CLOCKS.iter().fold(t.to_string(), |t, k| t.split(k).map(|x| x.trim_start_matches(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join(k));
     if !always && LIVE.into_iter().all(|n| std::fs::read_to_string(inbox::slot_file(addons, n)).is_ok_and(|old| news(&old) == news(&text(n)))) { return Ok(false) }
     let mut r = Ok(true);
     for n in LIVE {

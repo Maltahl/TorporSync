@@ -2245,6 +2245,42 @@ fn a_reload_syncs_both_ways() {
     assert!(slot(1).is_none() && slot(52).is_none(), "John's slots stay his");
 }
 
+/// Every answer of the site carries its own clock, and two of ours carry this computer's: asked again ten minutes later, nothing is new. A search posted again is.
+#[test]
+fn asking_again_without_news_leaves_the_slots_alone() {
+    let n = Arc::new(Mutex::new((0, 100))); // how often it was asked, and when the search was posted
+    let n2 = n.clone();
+    let m = mock(move |r| {
+        let mut n = n2.lock().unwrap();
+        n.0 += 1;
+        let at = 1_798_000_000 + n.0 * 600;
+        match r.1.split('?').next().unwrap() {
+            "/api/me/lists" => (200, json(&format!(r#"{{"now":{at},"shop":[{{"id":5,"qty":2,"updated":1798000000}}],"sell":[]}}"#))),
+            "/api/me" => (200, json(r#"{"characters":[{"realm":"pvp","name":"Ann","surname":"Stone"}]}"#)),
+            "/api/playstyle" => (200, json(r#"{"style":"casual","reason":"28d"}"#)),
+            p if p.starts_with("/api/mount-goal/") => (200, json(r#"{"goals":{"mount":{"have":true}},"level":60}"#)),
+            "/api/guild/lfg" => (200, json(&format!(r#"{{"at":{at},"posts":[{{"n":"Bo Stone","dungeon":"Deadmines","role":"healer","note":"tonight","src":"site","at":{}}}]}}"#, n.1))),
+            "/api/guild/wants" => (200, json(&format!(r#"{{"at":{at},"wants":{{}}}}"#))),
+            _ => (404, vec![]),
+        }
+    });
+    let t = tempfile::tempdir().unwrap();
+    let (d, ad) = (Dirs::under(t.path()), run::addons(t.path()));
+    fs::create_dir_all(ad.join(down::ADDON)).unwrap();
+    inbox::install(&ad).unwrap();
+    let api = Api::new(&m.base, Some("tok".into()));
+    let f = ad.join("TorporSim_Inbox60/Inbox.lua");
+    let pull = || { std::thread::sleep(Duration::from_millis(1100)); run::pull(&api, &d, t.path(), false); fs::metadata(&f).unwrap().modified().unwrap() };
+    let first = pull();
+    let sync = lua_of(&f).unwrap().get("TorporSimSync").cloned().unwrap();
+    assert!(["lists", "me"].iter().all(|k| sync.get(k).and_then(|x| x.str()).is_some()), "both are in it: {sync:?}");
+    assert_eq!(pull(), first, "nothing new");
+    n.lock().unwrap().1 = 200;
+    let posted = pull();
+    assert!(posted > first, "Bo looks for a group again, with the same words");
+    assert_eq!(pull(), posted);
+}
+
 /// The slots are eight files of half a megabyte: written again only when something in them is new, or when the game waits for them.
 #[test]
 fn the_live_slots_are_written_when_something_is_new() {
