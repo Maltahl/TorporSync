@@ -20,7 +20,7 @@ fn signup(x: &lua::Lv) -> Option<(String, i64, Value)> {
 /// (char, signup JSON) of every valid entry in one file, oldest first.
 pub fn signups_in(text: &str) -> Vec<(String, Value)> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         for x in items(v.get("signups")) { if let Some((c, _, j)) = signup(x) { out.push((c, j)) } }
     }
     out.sort_by_key(|x| x.1["at"].as_i64().unwrap_or(0));

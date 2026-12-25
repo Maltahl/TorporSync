@@ -237,7 +237,7 @@ type Found = (String, Vec<(i64, Value)>, Vec<(i64, Value)>);
 /// (char, runs, trophies) of every valid entry in one file, oldest first.
 pub fn runs_in(text: &str) -> Vec<Found> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
         let podium = matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("podium")), Some(lua::Lv::Bool(true)));
         // fight replays only under the text that names them (Consent.lua VERSION.podium = 2)
@@ -281,7 +281,7 @@ fn raid_try(x: &lua::Lv, podium: bool) -> Option<(i64, Value)> {
 /// (char, raid tries) of every valid entry in one file, oldest first.
 pub fn tries_in(text: &str) -> Vec<(String, Vec<(i64, Value)>)> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
         let podium = matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("podium")), Some(lua::Lv::Bool(true)));
         for (k, c) in chars {
@@ -399,7 +399,7 @@ fn award(x: &lua::Lv) -> Option<Value> {
 /// (char, awards oldest first) of every confirmed award in one file; none without the podium consent.
 pub fn awards_in(text: &str) -> Vec<(String, Vec<Value>)> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         if !matches!(v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("podium")), Some(lua::Lv::Bool(true))) { continue }
         let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
         for (k, c) in chars {

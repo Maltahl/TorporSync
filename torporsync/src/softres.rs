@@ -44,7 +44,7 @@ fn entry(e: &lua::Lv) -> Option<Queued> {
 /// skipped: they can never go up. A nil or absent `srQueue` gives an empty list.
 pub fn queued(text: &str) -> Vec<Queued> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         let Some(lua::Lv::Table(q)) = v.get("srQueue") else { continue };
         for (_, e) in q {
             if let Some(x) = entry(e) {
@@ -249,7 +249,7 @@ pub fn post_with(api: &Api, dirs: &Dirs, wow: &Path, base: &str) -> Vec<String> 
         }
         // /tsroll clear: forget own server uploads, one code or all, each entry once
         let Ok(parsed) = lua::parse_file(&text) else { continue };
-        for (_, v) in &parsed {
+        for (_, v) in parsed.iter() {
             let Some(lua::Lv::Table(q)) = v.get("srForget") else { continue };
             for (_, e) in q {
                 let Some((code, at)) = forget_entry(e) else { continue };

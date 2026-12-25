@@ -52,7 +52,7 @@ fn item_id(k: &Lv) -> Option<i64> {
     (n.fract() == 0.0 && (1.0..=1e6).contains(&n)).then_some(n as i64)
 }
 fn globals(text: &str, name: &str) -> Vec<Lv> {
-    lua::parse_file(text).map(|f| f.into_iter().filter(|(n, _)| n == name).map(|x| x.1).collect()).unwrap_or_default()
+    lua::parse_file(text).map(|f| f.iter().filter(|(n, _)| n == name).map(|x| x.1.clone()).collect()).unwrap_or_default()
 }
 
 pub fn auctionator(text: &str) -> Vec<Book> {

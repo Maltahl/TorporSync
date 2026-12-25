@@ -51,7 +51,7 @@ fn strings(v: Option<&lua::Lv>) -> Map<String, Value> {
 /// One TorporSim.lua -> the body for POST /api/sync/items, or None: no finished scan, a scan running (its records are half new), or a
 /// file WoW is still writing.
 pub fn read(text: &str) -> Option<Value> {
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         let d = v.get("itemScan")?;
         let at = d.get("at")?.num().filter(|n| *n > 0.0)?;

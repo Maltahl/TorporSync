@@ -354,7 +354,13 @@ impl Api {
     /// The guild master price history (prices.rs master_lua).
     pub fn prices_master(&self) -> Result<Value> {
         let mut out = vec![];
-        self.send(self.req(reqwest::Method::GET, "/api/sync/prices/master"))?.take(16 << 20).read_to_end(&mut out)?;
+        self.send(self.req(reqwest::Method::GET, "/api/sync/prices/master"))?.take(64 << 20).read_to_end(&mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+    /// The Blizzard feed's current prices (prices.rs now_lua); `have`: the `at` of the ones on this computer, the same again is `{"at", "same": true}`
+    pub fn prices_now(&self, have: u64) -> Result<Value> {
+        let mut out = vec![];
+        self.send(self.req(reqwest::Method::GET, "/api/sync/prices/now").query(&[("have", have)]))?.take(16 << 20).read_to_end(&mut out)?;
         Ok(serde_json::from_slice(&out)?)
     }
     /// The member's own Shopping and Plan-to-sell lists (mylists.rs) -> `{"now", "shop": [..], "sell": [..]}`.

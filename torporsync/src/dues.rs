@@ -41,7 +41,7 @@ pub fn restore(dirs: &Dirs, addons: &Path) -> Result<()> {
 /// One SavedVariables text -> (consent `duesbank` given, the deposit lines `{ t, who, a }`); None when it does not parse
 pub fn read_bank(text: &str) -> Option<(bool, Vec<Value>)> {
     let (mut yes, mut db, mut out) = (false, false, vec![]);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         yes = v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("duesbank")) == Some(&lua::Lv::Bool(true));

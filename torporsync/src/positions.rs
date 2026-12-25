@@ -44,7 +44,7 @@ pub fn collect(texts: &[String], now: i64) -> (Vec<Value>, Value) {
     let mut best: HashMap<String, (i64, Value)> = HashMap::new();
     let mut bounds = serde_json::Map::new();
     for t in texts {
-        for (_, v) in lua::parse_file(t).unwrap_or_default() {
+        for (_, v) in lua::parse_file(t).unwrap_or_default().iter() {
             if let Some(lua::Lv::Table(p)) = v.get("guildPos") {
                 for (k, e) in p {
                     let lua::Lv::Str(name) = k else { continue };

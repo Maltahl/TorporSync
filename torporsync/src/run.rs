@@ -3,7 +3,7 @@ use crate::{api::{self, Api}, config::Dirs, down, inbox, strip, up, voice};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
-use std::{path::{Path, PathBuf}, sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc}, thread, time::{Duration, Instant}};
 
 /// What the no-argument (double-click) start does, in order.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -31,35 +31,39 @@ pub fn addons(wow: &Path) -> PathBuf {
     wow.join("Interface").join("AddOns")
 }
 
-/// Write Sync.lua; the signed updates (and the member's own lists) are fetched at most every 10 minutes (and on the first call), or now when `fresh` (an order went up:
-/// the next /reload should list it). A failed fetch is logged and keeps the updates already in the file.
-fn write_sync(api: &Api, dirs: &Dirs, wow: &Path, acked: &[String], fresh: bool) -> Result<()> {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let due = {
-        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let due = fresh || l.is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
-        if due {
-            *l = Some(std::time::Instant::now());
-        }
-        due
-    };
-    let ups = match due.then(|| api.updates()) {
-        Some(Err(e)) => {
+/// Sync.lua with what the site has now: the signed updates (raids, sign-ups, orders, loot), the member's own lists, playstyle and mount goals. A failed fetch is logged and
+/// keeps what is in the file
+pub fn refresh_sync(api: &Api, dirs: &Dirs, wow: &Path) {
+    let ups = match api.updates() {
+        Ok(u) => Some(u),
+        Err(e) => {
             dirs.log(&format!("site updates: {e}"));
             crate::wants::denied(&e).then(Vec::new) // not a member (any more) or unlinked: no raid, order or loot note of the guild stays on this computer
         }
-        u => u.and_then(Result::ok),
     };
-    // the member's own Shopping / Plan-to-sell lists (mylists.rs), on the same schedule; a failed fetch keeps the file's
-    let lists = if due { crate::mylists::fetch(api).map_err(|e| dirs.log(&format!("my lists: {e}"))).ok() } else { None };
-    // the member's playstyle + mount goal ticks (me.rs), same schedule; a failed fetch keeps the file's
-    let me = if due { crate::me::fetch(api).map_err(|e| dirs.log(&format!("playstyle / mount goal: {e}"))).ok() } else { None };
-    inbox::write_sync_lists(&addons(wow), acked, ups.as_deref(), lists.as_deref(), me.as_deref())
+    let lists = crate::mylists::fetch(api).map_err(|e| dirs.log(&format!("my lists: {e}"))).ok();
+    let me = crate::me::fetch(api).map_err(|e| dirs.log(&format!("playstyle / mount goal: {e}"))).ok();
+    if let Err(e) = inbox::write_sync_lists(&addons(wow), &[], ups.as_deref(), lists.as_deref(), me.as_deref()) { dirs.log(&format!("site updates: {e}")) }
 }
 
-/// Sync.lua again with what the site has now (every 10 minutes; the game reads it at the next login or /reload)
-pub fn refresh_sync(api: &Api, dirs: &Dirs, wow: &Path) {
-    if let Err(e) = write_sync(api, dirs, wow, &[], true) { dirs.log(&format!("site updates: {e}")) }
+/// Everything small the site has for the game, into the files it reads at a login or /reload, and into the slots it still reads after one (live.rs). `reloaded`: the game has
+/// just written its file, so it is about to look. The price master with its history (6 hours) and the guild addon (15 minutes) have their own pace.
+pub fn pull(api: &Api, dirs: &Dirs, wow: &Path, reloaded: bool) {
+    static SAID: Mutex<std::collections::BTreeMap<&str, String>> = Mutex::new(std::collections::BTreeMap::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner()); // held to the end: one pull at a time
+    let ad = addons(wow);
+    refresh_sync(api, dirs, wow);
+    for (what, r) in [("guild lfg", crate::lfg::sync(api, dirs, &ad)), ("guild wants", crate::wants::sync(api, dirs, &ad)), ("guild ratings", crate::ratings::sync(api, dirs, &ad, wow)),
+        ("guild dues", crate::dues::sync(api, dirs, &ad)), ("current prices", crate::prices::sync_now(api, dirs, &ad))] {
+        // every ten minutes and at every /reload: an answer is worth a line when it is another one than last time ("no dues rule" is one)
+        let line = match r { Ok(0) => { said.remove(what); continue } Ok(n) => format!("{n} bytes"), Err(e) => e.to_string() };
+        if said.get(what) != Some(&line) { dirs.log(&format!("{what}: {line}")); said.insert(what, line); }
+    }
+    match crate::live::push(&ad, reloaded) {
+        Err(e) => dirs.log(&format!("live slots: {e}")),
+        Ok(true) if reloaded => dirs.log("the game wrote its file: the site's news is there for it"),
+        Ok(_) => {}
+    }
 }
 
 /// F336: a config backup each time TorporSync starts while the game is closed (unchanged files make no new copy).
@@ -82,7 +86,7 @@ pub fn run(dirs: Dirs, wow: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Start the sync threads (up, down, LFG, screenshots, prices, wants, ratings, dues, answers) and return their handles; `run` joins them,
+/// Start the sync threads (up, guild addon, pull, screenshots, price master, answers) and return their handles; `run` joins them,
 /// the UI (`ui.rs`) leaves them running next to its server.
 pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
     auto_backup(&dirs, &wow);
@@ -90,13 +94,29 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
     let api = Arc::new(Api::new(&dirs.api(), Some(token)));
     let dirs = Arc::new(dirs);
     inbox::install(&addons(&wow))?;
-    write_sync(&api, &dirs, &wow, &[], false)?;
+    inbox::write_sync(&addons(&wow), &[])?; // the addon sees that TorporSync runs here, also while the site is down
     dirs.log(&format!("running against {}", wow.display()));
     after_a_silence(&dirs);
     let mut hs = vec![];
+    let (reloaded, news) = mpsc::channel();
     {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || up_loop(&api, &dirs, &wow)));
+        hs.push(thread::spawn(move || up_loop(&api, &dirs, &wow, &reloaded)));
+    }
+    {
+        // what the site has for the game: at start, every 10 minutes, and when the game has written its file (up_loop)
+        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
+        hs.push(thread::spawn(move || {
+            pull(&api, &dirs, &wow, false);
+            loop {
+                let woken = match news.recv_timeout(Duration::from_secs(10 * 60)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => { thread::sleep(Duration::from_secs(10 * 60)); false } // the up loop could not start (no file watcher): on the clock then
+                    r => r.is_ok(),
+                };
+                while news.try_recv().is_ok() {} // several at once are one
+                pull(&api, &dirs, &wow, woken);
+            }
+        }));
     }
     {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
@@ -120,18 +140,6 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
         }));
     }
     {
-        // Guild LFG board cards (lfg.rs): at start, then every 10 minutes
-        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || loop {
-            match crate::lfg::sync(&api, &dirs, &addons(&wow)) {
-                Ok(n) => dirs.log(&format!("guild lfg: {n} bytes")),
-                Err(e) => dirs.log(&format!("guild lfg: {e}")),
-            }
-            thread::sleep(Duration::from_secs(10 * 60));
-            refresh_sync(&api, &dirs, &wow); // raids, sign-ups, orders: without it the next login shows the site as it was when the game last wrote its file
-        }));
-    }
-    {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
         hs.push(thread::spawn(move || shot_loop(&api, &dirs, &wow)));
     }
@@ -147,39 +155,6 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
         }));
     }
     {
-        // the guild's wants (consent "wants"): at start, then every hour (the addon's loot roll advice reads them at the next /reload)
-        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || loop {
-            match crate::wants::sync(&api, &dirs, &addons(&wow)) {
-                Ok(n) => dirs.log(&format!("guild wants: {n} bytes")),
-                Err(e) => dirs.log(&format!("guild wants: {e}")),
-            }
-            thread::sleep(Duration::from_secs(3600));
-        }));
-    }
-    {
-        // the guild's rating totals (consent "ratings"): at start, then every hour; the addon reads them at the next /reload
-        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || loop {
-            match crate::ratings::sync(&api, &dirs, &addons(&wow), &wow) {
-                Ok(n) => dirs.log(&format!("guild ratings: {n} bytes")),
-                Err(e) => dirs.log(&format!("guild ratings: {e}")),
-            }
-            thread::sleep(Duration::from_secs(3600));
-        }));
-    }
-    {
-        // my dues (17E): at start, then every hour; the addon's Guild > Bank "Dues" line reads them at the next /reload
-        let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
-        hs.push(thread::spawn(move || loop {
-            match crate::dues::sync(&api, &dirs, &addons(&wow)) {
-                Ok(n) => dirs.log(&format!("guild dues: {n} bytes")),
-                Err(e) => dirs.log(&format!("guild dues: {e}")),
-            }
-            thread::sleep(Duration::from_secs(3600));
-        }));
-    }
-    {
         let (api, dirs, wow) = (api.clone(), dirs.clone(), wow.clone());
         hs.push(thread::spawn(move || answer_loop(&api, &dirs, &wow, 25)));
     }
@@ -187,108 +162,84 @@ pub fn start(dirs: Dirs, wow: PathBuf) -> Result<Vec<thread::JoinHandle<()>>> {
     Ok(hs)
 }
 
-/// `torporsync sync --now`: one up + down pass (what the daemon's ticks do), then exit.
-pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
-    let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
-    let api = Api::new(&dirs.api(), Some(token));
-    after_a_silence(dirs);
-    let mut bank = crate::guildbank::start(dirs, wow);
-    let mut upped = 0;
-    let mut failed = false;
-    let mut acked = vec![];
-    for p in up::saved_variable_files(wow) {
-        match up::upload_file(&api, dirs, &p, &api::backoff()[..4]) {
-            Ok((n, a)) => { upped += n; acked.extend(a); }
-            Err(e) => { failed = true; dirs.log(&format!("up-sync {}: {e}", p.display())); crate::status::up_err(dirs, &format!("up-sync: {e}")); }
-        }
-    }
-    // the outboxes that ride the same SavedVariables files, as the daemon's ticks do: orders, the softres queue, price deltas
-    acked.extend(crate::orders::post_orders(&api, dirs, wow, &mut std::collections::HashSet::new()));
-    crate::prices::post_prices(&api, dirs, wow);
-    crate::routerec::post_routes(&api, dirs, wow); // SYNC-01: consent "routes" only
-    crate::guildbank::post_guildbank(&api, dirs, wow, &mut bank);
-    crate::errors::post_errors(&api, dirs, wow); // GLD-04: consent "errors" only
-    crate::pvplists::post_pvplists(&api, dirs, wow); // 14D
-    crate::duels::post_duels(&api, dirs, wow); // PvP duel ladder: consent "pvpladder" only
-    crate::ratings::post_ratings(&api, dirs, wow); // SOC-09: consent "ratings" only
-    acked.extend(crate::softres::post(&api, dirs, wow));
-    let _ = write_sync(&api, dirs, wow, &acked, false);
-    dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
-    if crate::lfg::post_lfg(&api, dirs, wow) {
-        let _ = crate::lfg::sync(&api, dirs, &addons(wow));
-    }
-    match crate::lfg::sync(&api, dirs, &addons(wow)) {
-        Ok(n) => dirs.log(&format!("guild lfg: {n} bytes")),
-        Err(e) => dirs.log(&format!("guild lfg: {e}")),
-    }
-    if !failed { crate::status::up_ok(dirs, upped); }
-    match down::sync_guild(&api, dirs, &addons(wow), &api::backoff()[..3]) {
-        Ok(_) => { dirs.log("sync --now: guild board down"); crate::status::down_ok(dirs, dirs.load().guild_build.as_deref()); }
-        Err(e) => { dirs.log(&format!("guild sync: {e}")); crate::status::down_err(dirs, &format!("guild sync: {e}")); }
-    }
-    println!("synced now: {upped} export(s) up; guild board + LFG down. The log is {}", dirs.data.join("torporsync.log").display());
-    Ok(())
+/// What the outboxes remember from pass to pass
+struct Up {
+    activity: Option<u64>,
+    trail: crate::trail::TrailState,
+    journey: crate::journey::JourneyState,
+    runs: crate::runs::RunsState,
+    pos: crate::positions::PosState,
+    cd: crate::profcd::CdState,
+    orders: std::collections::HashSet<String>,
+    bank: crate::guildbank::Sent,
 }
-
-fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
-    while !wow.join("WTF/Account").is_dir() { thread::sleep(Duration::from_secs(5)) } // the game makes it at the first login
-    let last_activity = std::cell::Cell::new(None);
-    let trail = std::cell::RefCell::new(crate::trail::TrailState::load(dirs));
-    let journey = std::cell::RefCell::new(crate::journey::JourneyState::load(dirs));
-    let runs = std::cell::RefCell::new(crate::runs::RunsState::load(dirs));
-    let pos = std::cell::RefCell::new(crate::positions::PosState::default());
-    let cd = std::cell::RefCell::new(crate::profcd::CdState::default());
-    let orders_done = std::cell::RefCell::new(std::collections::HashSet::new());
-    let bank = std::cell::RefCell::new(crate::guildbank::start(dirs, wow));
-    let go = |p: &Path| {
-        let orders = crate::orders::post_orders(api, dirs, wow, &mut orders_done.borrow_mut());
+impl Up {
+    fn new(dirs: &Dirs, wow: &Path) -> Up {
+        Up { activity: None, trail: crate::trail::TrailState::load(dirs), journey: crate::journey::JourneyState::load(dirs), runs: crate::runs::RunsState::load(dirs),
+            pos: Default::default(), cd: Default::default(), orders: Default::default(), bank: crate::guildbank::start(dirs, wow) }
+    }
+    /// Everything that rides in the SavedVariables files, once: the exports of `files` and every outbox. -> exports sent
+    fn pass(&mut self, api: &Api, dirs: &Dirs, wow: &Path, files: &[PathBuf]) -> usize {
+        let _once = crate::lua::keep();
+        let mut acked = crate::orders::post_orders(api, dirs, wow, &mut self.orders);
         // the softres outbox (TorporSimDB.srQueue): the SavedVariables files are only read; its acks ("sr.<code>") ride Sync.lua
-        let sr = crate::softres::post(api, dirs, wow);
-        let fresh = orders.iter().any(|a| a.starts_with("o."));
-        match up::upload_file(api, dirs, p, &api::backoff()[..4]) {
-            Ok((n, acked)) => {
-                if n > 0 {
-                    dirs.log(&format!("uploaded {n} character export(s)"));
-                }
-                crate::status::up_ok(dirs, n);
-                let _ = write_sync(api, dirs, wow, &[orders, sr, acked].concat(), fresh);
-            }
-            Err(e) => {
-                dirs.log(&format!("up-sync {}: {e}", p.display()));
-                crate::status::up_err(dirs, &format!("up-sync: {e}"));
-                if !orders.is_empty() || !sr.is_empty() {
-                    let _ = write_sync(api, dirs, wow, &[orders, sr].concat(), fresh);
-                }
+        acked.extend(crate::softres::post(api, dirs, wow));
+        let (mut sent, mut failed) = (0, false);
+        for p in files {
+            match up::upload_file(api, dirs, p, &api::backoff()[..4]) {
+                Ok((n, a)) => { sent += n; acked.extend(a) }
+                Err(e) => { failed = true; dirs.log(&format!("up-sync {}: {e}", p.display())); crate::status::up_err(dirs, &format!("up-sync: {e}")) }
             }
         }
-        let mut l = last_activity.get();
-        up::post_activity(api, dirs, wow, &mut l);
-        last_activity.set(l);
-        crate::trail::post_trail(api, dirs, wow, &mut trail.borrow_mut());
-        crate::journey::post_journey(api, dirs, wow, &mut journey.borrow_mut());
-        crate::runs::post_runs(api, dirs, wow, &mut runs.borrow_mut());
-        crate::signups::post_signups(api, dirs, wow, &mut runs.borrow_mut());
-        crate::positions::post_positions(api, dirs, wow, &mut pos.borrow_mut());
-        crate::profcd::post_profcd(api, dirs, wow, &mut cd.borrow_mut()); // CRF-02: members' profession cooldowns, consent "profcd" only
+        if sent > 0 { dirs.log(&format!("uploaded {sent} character export(s)")) }
+        if !failed { crate::status::up_ok(dirs, sent) }
+        if let Err(e) = inbox::write_sync(&addons(wow), &acked) { dirs.log(&format!("site updates: {e}")) }
+        up::post_activity(api, dirs, wow, &mut self.activity);
+        crate::trail::post_trail(api, dirs, wow, &mut self.trail);
+        crate::journey::post_journey(api, dirs, wow, &mut self.journey);
+        crate::runs::post_runs(api, dirs, wow, &mut self.runs);
+        crate::signups::post_signups(api, dirs, wow, &mut self.runs);
+        crate::positions::post_positions(api, dirs, wow, &mut self.pos);
+        crate::profcd::post_profcd(api, dirs, wow, &mut self.cd); // CRF-02: members' profession cooldowns, consent "profcd" only
         crate::prices::post_prices(api, dirs, wow);
         crate::farms::post_farms(api, dirs, wow);
         crate::dues::post_bank(api, dirs, wow); // 17E: a treasurer's bank log, consent duesbank only
         crate::boards::post_boards(api, dirs, wow); // 17D: gold board + emote stats, consents goldboard / emotestats only
         crate::routerec::post_routes(api, dirs, wow); // SYNC-01: finished dungeon runs, consent "routes" only
         crate::errors::post_errors(api, dirs, wow); // GLD-04: consent "errors" only
-        if crate::lfg::post_lfg(api, dirs, wow) {
-            let _ = crate::lfg::sync(api, dirs, &addons(wow)); // a changed post: pull the fresh board right away
-        }
-        crate::guildbank::post_guildbank(api, dirs, wow, &mut bank.borrow_mut()); // GLD-03: consent "bankchar" only
+        crate::lfg::post_lfg(api, dirs, wow); // the pull after this pass brings the fresh board
+        crate::guildbank::post_guildbank(api, dirs, wow, &mut self.bank); // GLD-03: consent "bankchar" only
         crate::ratings::post_ratings(api, dirs, wow); // SOC-09: shared player ratings, consent "ratings" only
         crate::pvplists::post_pvplists(api, dirs, wow); // 14D: own PvP list entries, consent "pvplists" only
         crate::duels::post_duels(api, dirs, wow); // PvP duel ladder, consent "pvpladder" only
-        crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
-        crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
-    };
-    for p in up::saved_variable_files(wow) {
-        go(&p);
+        sent
     }
+}
+
+/// `torporsync sync --now` and the window's "Sync now": one up + down pass (what the threads do), then exit.
+pub fn sync_once(dirs: &Dirs, wow: &Path) -> Result<()> {
+    let token = dirs.token_get().ok_or_else(|| anyhow::anyhow!("not linked: run `torporsync link` first"))?;
+    let api = Api::new(&dirs.api(), Some(token));
+    after_a_silence(dirs);
+    let upped = Up::new(dirs, wow).pass(&api, dirs, wow, &up::saved_variable_files(wow));
+    dirs.log(&format!("sync --now: uploaded {upped} character export(s)"));
+    match down::sync_guild(&api, dirs, &addons(wow), &api::backoff()[..3]) {
+        Ok(_) => { dirs.log("sync --now: guild board down"); crate::status::down_ok(dirs, dirs.load().guild_build.as_deref()); }
+        Err(e) => { dirs.log(&format!("guild sync: {e}")); crate::status::down_err(dirs, &format!("guild sync: {e}")); }
+    }
+    pull(&api, dirs, wow, true);
+    println!("synced now: {upped} export(s) up; the guild site's news down. The log is {}", dirs.data.join("torporsync.log").display());
+    Ok(())
+}
+
+/// `reloaded` wakes the pull: when the game starts writing its file (a /reload reads our files seconds later) and when what it wrote is on the site
+fn up_loop(api: &Api, dirs: &Dirs, wow: &Path, reloaded: &mpsc::Sender<()>) {
+    while !wow.join("WTF/Account").is_dir() { thread::sleep(Duration::from_secs(5)) } // the game makes it at the first login
+    let mut up = Up::new(dirs, wow);
+    up.pass(api, dirs, wow, &up::saved_variable_files(wow));
+    crate::alerts::send_alerts(dirs, wow, now_secs()); // F166: local push only, no guild server
+    crate::itemscan::post_items(api, dirs, wow); // 4.20.1 "Scan server": last, a new scan takes minutes (paced parts)
+    let _ = reloaded.send(());
     let (tx, rx) = mpsc::channel();
     let w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
         if let Ok(e) = e && wakes(&e.kind) {
@@ -306,14 +257,18 @@ fn up_loop(api: &Api, dirs: &Dirs, wow: &Path) {
     if let Err(e) = w.watch(&wow.join("WTF/Account"), RecursiveMode::Recursive) {
         return dirs.log(&format!("cannot watch WTF/Account: {e}"));
     }
-    let mut deb = up::Debounce::new(Duration::from_secs(3));
+    let (mut deb, mut quiet) = (up::Debounce::new(Duration::from_secs(3)), vec![]);
     loop {
         if let Ok(p) = rx.recv_timeout(Duration::from_millis(500)) {
+            if !deb.pending() { let _ = reloaded.send(()); }
             deb.note(p, Instant::now());
         }
-        for p in deb.due(Instant::now()) {
-            go(&p);
-        }
+        quiet.extend(deb.due(Instant::now()));
+        if quiet.is_empty() || deb.pending() { continue } // the game writes two files, the account's and the character's: one pass for both
+        up.pass(api, dirs, wow, &std::mem::take(&mut quiet));
+        let _ = reloaded.send(());
+        crate::alerts::send_alerts(dirs, wow, now_secs());
+        crate::itemscan::post_items(api, dirs, wow);
     }
 }
 

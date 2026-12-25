@@ -191,7 +191,7 @@ fn read_live_post(live: &lua::Lv, now: i64) -> Option<Value> {
 /// Read one account `TorporSim.lua` -> `Some((consent_yes, posts_to_upload))`, or `None` if unparsed / no `TorporSimDB`.
 pub fn read(text: &str, now: i64) -> Option<(bool, Vec<Value>)> {
     let (mut yes, mut db, mut posts) = (false, false, vec![]);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" {
             continue;
         }

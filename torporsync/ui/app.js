@@ -259,7 +259,7 @@ async function vAccount(main) {
     h("div", { class: "card rail " + (s.linked ? "good" : "gold") },
       h("p", { class: "state", text: s.linked ? "Linked" : "Not linked" }),
       s.linked ? h("dl", { class: "rows" }, h("dt", { text: "Account" }), h("dd", { text: s.account.name || "your aggro.torpor.dk account" }), h("dt", { text: "Token" }), h("dd", { class: "mono", text: s.account.token_hint })) : h("p", { text: "Linking lets TorporSync send your characters to your guild's site and fetch the guild addon." }),
-      s.linked && !s.restart_needed ? h("p", { class: "hint" }, s.guild_build ? "The TorporSim addon is in your game and stays up to date. Your character goes up when you log out or type /reload." :
+      s.linked && !s.restart_needed ? h("p", { class: "hint" }, s.guild_build ? "The TorporSim addon is in your game and stays up to date. When you log out or type /reload, your character goes up and the guild site's news (raids, orders, auction prices) comes into the game." :
         "TorporSync is putting the TorporSim addon in your game now. Then start the game (close it first if it is open) and log in once. ", s.guild_build ? null : h("a", { href: "#/status", text: "Follow it on Status" })) : null,
       h("div", { class: "actions" }, s.linked ? unlink : linkBtn), out),
     h("details", { class: "card" }, h("summary", { text: "Advanced: site address" }),

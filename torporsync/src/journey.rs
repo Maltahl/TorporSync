@@ -61,7 +61,7 @@ fn event(e: &lua::Lv) -> Option<(i64, Value)> {
 /// (char, t, event JSON) of every valid event in one file, oldest first per file.
 pub fn events_in(text: &str) -> Vec<(String, i64, Value)> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         let Some(lua::Lv::Table(chars)) = v.get("chars") else { continue };
         for (k, c) in chars {
             let (lua::Lv::Str(name), Some(lua::Lv::Table(es))) = (k, c.get("journey").and_then(|t| t.get("events"))) else { continue };

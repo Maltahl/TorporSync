@@ -1,4 +1,4 @@
-//! The 60 LoadOnDemand "inbox" addons (TorporSim_Inbox01..60) answers are written into, and TorporSim_Guild/Sync.lua (the syncer flag).
+//! The 60 LoadOnDemand "inbox" addons: answers are written into TorporSim_Inbox01..52, the site's news into 53..60 (live.rs); and TorporSim_Guild/Sync.lua (the syncer flag).
 //! Each inbox can be loaded once per game session. The addon reads on a fixed schedule from the strip's `ts` (READS, sync-protocol
 //! section 6), starting at the strip's `ib`; an answer goes into the slot of the first read that is still to come. All slots start over
 //! when the addon's session id (`sid` of the strip) changes.
@@ -10,6 +10,8 @@ use anyhow::Result;
 use std::{fs, path::{Path, PathBuf}};
 
 pub const SLOTS: u8 = 60;
+/// The last slot for answers (addon/TorporSim/John.lua J.SLOTS)
+pub const ANSWERS: u8 = 52;
 /// Seconds after the strip's `ts` at which the addon reads slot ib, ib+1, ib+2, ib+3 (addon/TorporSim/John.lua J.SCHEDULE).
 pub const READS: [u64; 4] = [3, 12, 30, 75];
 /// The denser schedule advertised in the tocs (a newer addon uses it and says so with `rs` in its strip).
@@ -29,7 +31,7 @@ const ICON: &str = r"Interface\AddOns\TorporSim\Media\torporsim_icon";
 pub fn slot_name(n: u8) -> String {
     format!("TorporSim_Inbox{n:02}")
 }
-fn slot_file(addons: &Path, n: u8) -> PathBuf {
+pub(crate) fn slot_file(addons: &Path, n: u8) -> PathBuf {
     addons.join(slot_name(n)).join("Inbox.lua")
 }
 fn empty(n: u8) -> String {
@@ -54,7 +56,7 @@ pub fn lua_str(s: &str) -> String {
 
 fn toc(n: u8) -> String {
     let fast: Vec<String> = FAST.iter().map(u64::to_string).collect();
-    format!("## Interface: {INTERFACE}\n## Title: TorporSim Inbox {n:02}\n## Group: TorporSim\n## IconTexture: {ICON}\n## Notes: Written by TorporSync; carries one John answer into the game.\n## Dependencies: TorporSim\n## LoadOnDemand: 1\n## X-License: GPL-3.0-or-later\n## X-TorporSync-Reads: {}\n\nInbox.lua\n", fast.join(","))
+    format!("## Interface: {INTERFACE}\n## Title: TorporSim Inbox {n:02}\n## Group: TorporSim\n## IconTexture: {ICON}\n## Notes: Written by TorporSync; brings John's answers and the guild site's news into the game.\n## Dependencies: TorporSim\n## LoadOnDemand: 1\n## X-License: GPL-3.0-or-later\n## X-TorporSync-Reads: {}\n\nInbox.lua\n", fast.join(","))
 }
 
 /// toc + empty Inbox.lua for every slot. A toc is rewritten (atomically) when it differs; existing Inbox.lua files are left alone.
@@ -143,10 +145,10 @@ pub fn observe_session(addons: &Path, st: &mut State, sid: &str) -> Result<bool>
     Ok(true)
 }
 
-/// Remember a question's read schedule (from its strip) until its answer comes. `ib` outside 1..=SLOTS is ignored.
+/// Remember a question's read schedule (from its strip) until its answer comes. `ib` outside 1..=ANSWERS is ignored.
 /// `reads`: the strip's `rs` schedule (empty: the old READS).
 pub fn note_ask(st: &mut State, id: &str, ib: u8, ts: u64, reads: Vec<u64>) {
-    if (1..=SLOTS).contains(&ib) {
+    if (1..=ANSWERS).contains(&ib) {
         st.asks.retain(|k| k.id != id);
         st.asks.push(Ask { id: id.into(), ib, ts, reads });
         st.asks.drain(..st.asks.len().saturating_sub(20));
@@ -157,7 +159,7 @@ pub fn note_ask(st: &mut State, id: &str, ib: u8, ts: u64, reads: Vec<u64>) {
 /// `reads` empty: the old READS.
 pub fn pick(ib: u8, ts: u64, reads: &[u64], a: f64) -> Option<u8> {
     let k = (if reads.is_empty() { &READS[..] } else { reads }).iter().position(|r| ts.saturating_add(*r) as f64 >= a + SAFETY)?;
-    ib.checked_add(k as u8).filter(|n| *n <= SLOTS)
+    ib.checked_add(k as u8).filter(|n| *n <= ANSWERS)
 }
 
 use crate::api::{Pin, ToolCall};
@@ -259,8 +261,18 @@ mod tests {
         assert_eq!(at(10.51), Some(6));
         assert_eq!(at(73.5), Some(7));
         assert_eq!(at(73.51), None);
-        assert_eq!(pick(59, ts, &[], ts as f64 + 7.0), Some(60));
-        assert_eq!(pick(60, ts, &[], ts as f64 + 7.0), None, "slot 61 does not exist");
+        assert_eq!(pick(51, ts, &[], ts as f64 + 7.0), Some(52));
+        assert_eq!(pick(52, ts, &[], ts as f64 + 7.0), None, "slot 53 is not for answers");
+    }
+    #[test]
+    fn answers_stay_out_of_the_live_slots() {
+        // an addon before 4.29.0 counts to 60; 53..60 carry the site's news now (live.rs)
+        let ts = 1_700_000_000u64;
+        assert_eq!(pick(ANSWERS, ts, &[], ts as f64), Some(52));
+        assert_eq!(pick(ANSWERS, ts, &[], ts as f64 + 5.0), None);
+        let mut st = State::default();
+        note_ask(&mut st, "late", ANSWERS + 1, ts, vec![]);
+        assert!(st.asks.is_empty());
     }
     #[test]
     fn schedule_matrix_old_and_new_addon_and_torporsync() {

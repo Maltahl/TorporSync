@@ -67,7 +67,7 @@ fn bounty_rows(t: Option<&lua::Lv>) -> Vec<Value> {
 /// One account `TorporSim.lua` -> `Some((consent_yes, body))`; `None` when unparsed or without `TorporSimDB`.
 pub fn read(text_: &str) -> Option<(bool, Value)> {
     let (mut yes, mut db, mut body) = (false, false, json!({}));
-    for (name, v) in lua::parse_file(text_).ok()? {
+    for (name, v) in lua::parse_file(text_).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         if v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("pvplists")) != Some(&lua::Lv::Bool(true)) { continue }

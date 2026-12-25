@@ -31,7 +31,7 @@ pub fn message(kind: &str) -> Option<&'static str> {
 /// One TorporSim.lua -> (switch on, entries). None when it does not parse or has no TorporSimDB (half-written file).
 pub fn read(text: &str) -> Option<(bool, Vec<Entry>)> {
     let mut out = None;
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         let ph = v.get("phone");
         let on = ph.and_then(|p| p.get("on")) == Some(&Lv::Bool(true));

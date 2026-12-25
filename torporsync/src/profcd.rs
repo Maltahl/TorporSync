@@ -42,7 +42,7 @@ fn item(name: &str, e: &lua::Lv, now: i64) -> Option<(i64, Value)> {
 pub fn collect(texts: &[String], now: i64) -> Vec<Value> {
     let mut best: HashMap<String, (i64, Value)> = HashMap::new();
     for t in texts {
-        for (name, v) in lua::parse_file(t).unwrap_or_default() {
+        for (name, v) in lua::parse_file(t).unwrap_or_default().iter() {
             // consent is account-wide: a leftover entry of another character is not sent once any switch-off happened on this account
             if name != "TorporSimDB" || v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("profcd")) != Some(&lua::Lv::Bool(true)) { continue }
             if let Some(lua::Lv::Table(p)) = v.get("profcd") {

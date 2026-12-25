@@ -152,7 +152,7 @@ pub fn outbox(texts: &[String]) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut out: Vec<(f64, Value)> = vec![];
     for t in texts {
-        for (_, v) in lua::parse_file(t).unwrap_or_default() {
+        for (_, v) in lua::parse_file(t).unwrap_or_default().iter() {
             let Some(lua::Lv::Table(ob)) = v.get("ordersOut") else { continue };
             for (k, e) in ob {
                 let lua::Lv::Str(oid) = k else { continue };

@@ -23,7 +23,7 @@ fn time(v: Option<&lua::Lv>) -> Option<i64> { int(v).filter(|t| (1_000_000_000..
 /// One character `TorporSim.lua` -> the `POST /api/sync/duels` body; `None` without a ladder or without a valid name.
 pub fn read(text: &str, char_name: &str) -> Option<Value> {
     if !name_ok(char_name) { return None }
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimCharDB" { continue }
         let p = v.get("pvpLadder")?;
         let mut duels: Vec<Value> = rows(p.get("log")).into_iter().filter_map(|r| {

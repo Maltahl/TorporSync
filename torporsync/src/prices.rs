@@ -7,6 +7,8 @@
 //! Down: `GET /api/sync/prices/master` -> `AddOns/TorporSim_Guild/PriceMaster.lua` (`TorporSimPriceMaster = { v, at, realm, ah = { Alliance = { [id] = "<daily>" } } }`,
 //! the same daily string format the addon parses), a copy kept in the data dir to put back after a guild-addon replace. The master's `bnet` (the
 //! Blizzard AH feed: Alliance and Blackwater, "min,median,qty,m3,m14" base 36 per item) goes in as `bnet = { at, realm, ah }` (addon PriceHistory.Blizzard).
+//! Its current prices also come by themselves, `GET /api/sync/prices/now` -> `PriceNow.lua` (0.7.0: every ten minutes and after every /reload, when the site has newer ones; the
+//! master with the history stays at six hours). They are the site's, never the player's scan: nothing in this file sends them back up.
 //! Ladders (owner 2026-12-09, same consent): the last scan's listing ladder per AH (`TorporSimDB.ah["<realm>-<AH>"].dist`, addon AH.lua: the 8 cheapest
 //! distinct unit buyouts with their quantity) go to `POST /api/sync/ah-ladder` once per scan (`price_marks["...|ladder"].raw` = the scan's `at`).
 //! Other addons (F192, imports.rs): the same consenting account's Auctionator / TSM (own accounting) / Blackthornes SavedVariables go up as daily
@@ -18,12 +20,13 @@ use std::{collections::HashMap, path::Path};
 
 pub const AHS: [&str; 3] = ["Alliance", "Horde", "Neutral"];
 pub const FILE: &str = "PriceMaster.lua";
+pub const NOW: &str = "PriceNow.lua";
 /// Rows of each kind a request. The site's proxy refuses a body over 1,000,000 bytes; a raw and a daily row are at most 118 bytes together.
 pub const CHUNK: usize = 6000;
 const KEEP_DAYS: i64 = 14; // the server's raw window (whole days) and history window
 const HISTORY_DAYS: i64 = 400;
 const PRICE: i64 = 10_000_000_000;
-const MAX_BYTES: usize = 8 << 20; // a master bigger than this is refused (the server budgets 3.5 MB of guild history and 1.5 MB of Blizzard history, the current prices on top)
+const MAX_BYTES: usize = 32 << 20; // a master bigger than this is refused (0.6.5: 8 MiB, and the server stays under that)
 pub const TIERS: usize = 8; // the server's ladder cap (the addon's DIST_N)
 const LADDER_ITEMS: usize = 20000;
 const LADDER_PART: usize = 5000; // items a request, at most 171 bytes each (the server adds up the parts of one scan time)
@@ -87,15 +90,15 @@ pub fn books(text: &str) -> Vec<Book> {
 const IMPORTS_VER: f64 = 3.0;
 pub fn imports_ok(text: &str) -> bool {
     let Ok(vars) = lua::parse_file(text) else { return false };
-    vars.into_iter().any(|(name, v)| name == "TorporSimDB"
+    vars.iter().any(|(name, v)| name == "TorporSimDB"
         && v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("prices")) == Some(&lua::Lv::Bool(true))
         && v.get("comms").and_then(|c| c.get("ver")).and_then(|c| c.get("prices")).and_then(|x| x.num()).unwrap_or(1.0) >= IMPORTS_VER)
 }
 
 /// The realm most characters of this WoW account play on, by the number in their GUIDs (`TorporSimDB.ahHome`, addon AH.lua from 4.28.4 on); "" when the file does not say
 fn home_realm(text: &str) -> String {
-    let db = lua::parse_file(text).unwrap_or_default().into_iter().find(|(n, _)| n == "TorporSimDB");
-    db.and_then(|(_, v)| Some(v.get("ahHome")?.str()?.to_string())).filter(|h| h.len() <= 10 && h.bytes().all(|c| c.is_ascii_digit())).unwrap_or_default()
+    let file = lua::parse_file(text).unwrap_or_default();
+    file.iter().find(|(n, _)| n == "TorporSimDB").and_then(|(_, v)| Some(v.get("ahHome")?.str()?.to_string())).filter(|h| h.len() <= 10 && h.bytes().all(|c| c.is_ascii_digit())).unwrap_or_default()
 }
 /// The realm to name to the site: a key without one ("-Alliance", the Forever client rarely says it) is the account's home realm, which need not be the guild's
 fn realm_of<'a>(named: &'a str, home: &'a str) -> &'a str { if home.is_empty() || !named.trim_matches([' ', '?']).is_empty() { named } else { home } }
@@ -104,7 +107,7 @@ fn realm_of<'a>(named: &'a str, home: &'a str) -> &'a str { if home.is_empty() |
 /// never read as consent withdrawn). Rows hold the server's bounds, so one odd value never blocks a whole book.
 pub fn read(text: &str) -> Option<(bool, Vec<Book>, Vec<Ladder>)> {
     let (mut out, mut yes, mut db, mut lad) = (vec![], false, false, vec![]);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         let consent = v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("prices"));
@@ -324,24 +327,65 @@ pub fn master_lua(v: &Value) -> Result<String> {
     Ok(s)
 }
 
+/// The site's current prices -> `TorporSimPriceNow = { v, at, realm, rid, ats = { [house] = at }, ah = { [house] = { [id] = "min,median,qty,m3,m14,mv,lq" } } }` (addon PriceHistory.lua
+/// P.Feed). Only whitelisted keys, digits and base-36 numbers get in, as in `master_lua`.
+pub fn now_lua(v: &Value) -> Result<String> {
+    let word = |k: &str| lua_str(v[k].as_str().filter(|r| r.len() <= 32 && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).unwrap_or(""));
+    let mut s = format!("TorporSimPriceNow = {{ v = 1, at = {}, realm = {}, rid = {}, ats = {{", v["at"].as_u64().unwrap_or(0), word("realm"), word("rid"));
+    for ah in ["Alliance", "Neutral"] { if let Some(at) = v["ats"][ah].as_u64() { s.push_str(&format!(" {ah} = {at},")) } }
+    s.push_str(" }, ah = {\n");
+    for ah in ["Alliance", "Neutral"] {
+        let Some(items) = v["ah"][ah].as_object() else { continue };
+        s.push_str(&format!("{ah} = {{\n"));
+        for (id, d) in items {
+            let Some(d) = d.as_str() else { continue };
+            if id.is_empty() || id.len() > 8 || !id.bytes().all(|c| c.is_ascii_digit()) || d.len() > 80 || d.split(',').count() != 7 { continue }
+            if d.split(',').any(|f| f.is_empty() || !f.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())) { continue }
+            s.push_str(&format!("[{id}]=\"{d}\",\n"));
+        }
+        s.push_str("},\n");
+    }
+    s.push_str("} }\n");
+    if s.len() > MAX_BYTES { bail!("the current prices are {} bytes, over the {} cap", s.len(), MAX_BYTES) }
+    Ok(s)
+}
+
+/// not a member (any more): the guild's prices go from this computer
+fn gone(dirs: &Dirs, addons: &Path, e: &anyhow::Error) {
+    if !crate::wants::denied(e) { return }
+    for d in [dirs.data.clone(), addons.join(crate::down::ADDON)] { for f in [FILE, NOW] { let _ = std::fs::remove_file(d.join(f)); } }
+}
+
 /// Fetch the master and write it (and the data-dir copy). -> bytes written
 pub fn sync_master(api: &Api, dirs: &Dirs, addons: &Path) -> Result<usize> {
-    let v = api.prices_master().inspect_err(|e| if crate::wants::denied(e) { // not a member (any more): the guild's prices go too
-        for d in [dirs.data.clone(), addons.join(crate::down::ADDON)] { let _ = std::fs::remove_file(d.join(FILE)); }
-    })?;
-    let s = master_lua(&v)?;
+    let s = master_lua(&api.prices_master().inspect_err(|e| gone(dirs, addons, e))?)?;
     fsx::write_atomic(&dirs.data.join(FILE), s.as_bytes())?;
-    restore(dirs, addons)?;
+    put_back(dirs, addons, FILE)?;
     Ok(s.len())
 }
 
-/// Put the kept master into TorporSim_Guild (after a guild-addon replace dropped it); nothing when there is none or no guild addon.
-pub fn restore(dirs: &Dirs, addons: &Path) -> Result<()> {
+/// The current prices, when the site has newer ones than the data-dir copy (its `at` is the first number after "at = "). -> bytes written, 0 = nothing newer
+pub fn sync_now(api: &Api, dirs: &Dirs, addons: &Path) -> Result<usize> {
+    let copy = std::fs::read_to_string(dirs.data.join(NOW)).unwrap_or_default();
+    let have = copy.split_once(" at = ").and_then(|(_, r)| r.split(',').next()?.parse().ok()).unwrap_or(0);
+    let v = api.prices_now(have).inspect_err(|e| gone(dirs, addons, e))?;
+    let new = v["same"] != true && v["at"].as_u64().is_some_and(|at| at > 0); // 0: the site has no feed now, the last prices stay and show their age
+    let s = if new { now_lua(&v)? } else { copy };
+    if new { fsx::write_atomic(&dirs.data.join(NOW), s.as_bytes())? }
+    if new || !addons.join(crate::down::ADDON).join(NOW).exists() { put_back(dirs, addons, NOW)? }
+    Ok(if new { s.len() } else { 0 })
+}
+
+fn put_back(dirs: &Dirs, addons: &Path, file: &str) -> Result<()> {
     let d = addons.join(crate::down::ADDON);
-    match std::fs::read(dirs.data.join(FILE)) {
-        Ok(b) if d.is_dir() => fsx::write_atomic(&d.join(FILE), &b),
+    match std::fs::read(dirs.data.join(file)) {
+        Ok(b) if d.is_dir() => fsx::write_atomic(&d.join(file), &b),
         _ => Ok(()),
     }
+}
+/// Put the kept files into TorporSim_Guild (after a guild-addon replace dropped them); nothing when there is none or no guild addon.
+pub fn restore(dirs: &Dirs, addons: &Path) -> Result<()> {
+    put_back(dirs, addons, FILE).and(put_back(dirs, addons, NOW))
 }
 
 #[cfg(test)]
@@ -408,7 +452,7 @@ mod tests {
     #[ignore]
     fn ladder_payload_of_a_real_scan() {
         let text = std::fs::read_to_string(std::env::var("LADDER_SV").unwrap()).unwrap();
-        let db = lua::parse_file(&text).unwrap().into_iter().find(|(n, _)| n == "TorporSimDB").unwrap().1;
+        let db = lua::parse_file(&text).unwrap().iter().find(|(n, _)| n == "TorporSimDB").unwrap().1.clone();
         for l in ladders(db.get("ah").unwrap()) { // consent not checked here: a size measurement only, nothing is sent
             let body = serde_json::to_vec(&json!({ "realm": l.realm, "ah": l.ah, "at": l.at, "items": l.items })).unwrap();
             let tiers: usize = l.items.iter().map(|r| r.len() / 2).sum();

@@ -5,7 +5,14 @@ use std::{fs, path::{Path, PathBuf}};
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = sibling(path, ".tmp");
     fs::write(&tmp, data).map_err(|e| anyhow!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    let mut r = fs::rename(&tmp, path);
+    // Windows does not replace a file that is being read, and the game reads all of ours at a /reload, which is also when they are written
+    for _ in 0..if cfg!(windows) { 20 } else { 0 } {
+        if r.is_ok() { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        r = fs::rename(&tmp, path);
+    }
+    if let Err(e) = r {
         let _ = fs::remove_file(&tmp);
         return Err(anyhow!("replace {}: {e}", path.display()));
     }
@@ -40,6 +47,20 @@ pub fn replace_dir(new: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn a_file_the_game_is_reading_is_replaced_a_moment_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("Sync.lua");
+        fs::write(&p, "old").unwrap();
+        let read = fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap(); // others may read it, not replace it
+        assert!(fs::rename(&p, t.path().join("x")).is_err(), "the case this is about");
+        let game = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(350)); drop(read) });
+        write_atomic(&p, b"new").unwrap();
+        game.join().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+    }
     #[test]
     fn replace_keeps_one_backup() {
         let t = tempfile::tempdir().unwrap();

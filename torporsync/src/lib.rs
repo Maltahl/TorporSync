@@ -16,6 +16,7 @@ pub mod inbox;
 pub mod itemscan;
 pub mod journey;
 pub mod lfg;
+pub mod live;
 pub mod pvplists;
 pub mod lua;
 pub mod me;

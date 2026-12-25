@@ -760,7 +760,7 @@ impl Ui {
                 let file = dir.join("SavedVariables").join(up::FILE);
                 let mut consent = serde_json::Map::new();
                 if let Ok(t) = up::read_sv(&file) {
-                    for (n, v) in crate::lua::parse_file(&t).unwrap_or_default() {
+                    for (n, v) in crate::lua::parse_file(&t).unwrap_or_default().iter() {
                         if let (true, Some(crate::lua::Lv::Table(c))) = (n == "TorporSimDB", v.get("comms").and_then(|c| c.get("consent"))) {
                             for (k, x) in c {
                                 if let Some(k) = k.str().filter(|k| k.len() <= 40 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {

@@ -97,7 +97,7 @@ fn run(r: &lua::Lv) -> Option<Value> {
 /// Without consent the staged runs are ignored, whatever the file holds.
 pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
     let (mut out, mut yes, mut db) = (vec![], false, false);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         if v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("routes")) != Some(&lua::Lv::Bool(true)) { continue }

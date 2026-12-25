@@ -48,7 +48,7 @@ pub fn saved_variable_files(wow: &Path) -> Vec<PathBuf> {
 /// The text of a SavedVariables file. Every reader goes through here: the addon cuts texts by bytes, so a file can hold half a UTF-8 letter, and that must
 /// cost the letter (it becomes U+FFFD), not every upload.
 pub fn read_sv(p: &Path) -> std::io::Result<String> {
-    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
+    std::fs::read(p).map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Every WoW account's TorporSim.lua as (path, text); the per-character files hold no TorporSimDB. A file that cannot be read right now gets a text that does
@@ -122,7 +122,7 @@ pub struct Found {
 
 pub fn extract(text: &str) -> Result<Found> {
     let mut f = Found::default();
-    for (_, v) in lua::parse_file(text)? {
+    for (_, v) in lua::parse_file(text)?.iter() {
         let mut js = vec![];
         v.find_all("charJson", &mut js);
         f.chars.extend(js.into_iter().filter(|j| j.starts_with('{')).map(String::from));
@@ -140,7 +140,7 @@ pub fn extract(text: &str) -> Result<Found> {
 /// `TorporSimDB.chars["Name-Realm"].charJson` -> (that JSON text, "Name-Realm"): who an export belongs to (UI Characters screen, skip switch)
 pub fn char_keys(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for (name, v) in lua::parse_file(text).unwrap_or_default() {
+    for (name, v) in lua::parse_file(text).unwrap_or_default().iter() {
         if let (true, Some(lua::Lv::Table(chars))) = (name == "TorporSimDB", v.get("chars")) {
             for (k, e) in chars {
                 if let (Some(k), Some(j)) = (k.str(), e.get("charJson").and_then(|j| j.str())) {
@@ -238,7 +238,7 @@ pub type Activity = (String, String, u64, String); // who, type, ts, text
 /// Valid TorporSimDB.activityOut entries of one file: who 1-24 letters, known type, ts within 7 days (<= now+300), text <= 80 chars without control chars.
 pub fn activity_in(text: &str, now: u64) -> Vec<Activity> {
     let mut out = vec![];
-    for (_, v) in lua::parse_file(text).unwrap_or_default() {
+    for (_, v) in lua::parse_file(text).unwrap_or_default().iter() {
         let Some(lua::Lv::Table(items)) = v.get("activityOut") else { continue };
         for (_, e) in items {
             let (Some(who), Some(ty), Some(ts), Some(tx)) = (e.get("who").and_then(|x| x.str()), e.get("type").and_then(|x| x.str()), e.get("ts").and_then(|x| x.num()), e.get("text").and_then(|x| x.str())) else { continue };

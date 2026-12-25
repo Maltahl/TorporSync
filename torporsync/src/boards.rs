@@ -35,11 +35,11 @@ fn sum(cats: &lua::Lv, list: &[&str]) -> i64 {
 /// `today`: whole days since 1970 (the addon's day numbers are local-day numbers, so a day or two of slack is the server's check)
 pub fn read(text: &str, today: i64) -> Option<Read> {
     let (mut gold, mut emotes, mut db_seen, mut gold_yes, mut emote_yes) = (vec![], vec![], false, false, false);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db_seen = true;
-        gold_yes = consent(&v, "goldboard");
-        emote_yes = consent(&v, "emotestats");
+        gold_yes = consent(v, "goldboard");
+        emote_yes = consent(v, "emotestats");
         if gold_yes && let Some(lua::Lv::Table(chars)) = v.get("ledger").and_then(|l| l.get("days")) {
             for (c, days) in chars.iter().take(MAX_CHARS) {
                 let (Some(n), lua::Lv::Table(days)) = (name_of(c), days) else { continue };

@@ -27,7 +27,7 @@ fn entry(e: &lua::Lv) -> Option<Value> {
 /// One TorporSim.lua -> (consent "errors" given, its staged errors); None when it does not parse or has no TorporSimDB.
 pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
     let (mut out, mut yes, mut db) = (vec![], false, false);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         if v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("errors")) != Some(&lua::Lv::Bool(true)) { continue }

@@ -35,7 +35,7 @@ fn part(v: &lua::Lv) -> Option<(i64, i64, Vec<[i64; 2]>)> {
 /// TorporSimDB (WoW half-way through writing it: never read as consent withdrawn).
 pub fn read(text: &str) -> Option<(bool, Vec<Value>)> {
     let (mut out, mut yes, mut db) = (vec![], false, false);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         if v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("farms")) != Some(&lua::Lv::Bool(true)) { continue }
@@ -69,7 +69,7 @@ const NEEDS_GOLD: i64 = 10_000_000_000; // 1 million gold in copper: the server'
 pub fn read_runs(text: &str) -> Vec<Value> {
     let Ok(file) = lua::parse_file(text) else { return vec![] };
     let mut out = vec![];
-    for (name, v) in file {
+    for (name, v) in file.iter() {
         if name != "TorporSimDB" { continue }
         // finished farms went up only under consent version 2 (Consent.lua farms 2: its text names them)
         if v.get("comms").and_then(|c| c.get("ver")).and_then(|c| c.get("farms")).and_then(|x| x.num()).unwrap_or(1.0) < 2.0 { continue }

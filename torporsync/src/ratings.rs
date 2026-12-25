@@ -56,7 +56,7 @@ fn one(x: &lua::Lv, now: i64) -> Option<Value> {
 /// None when the file does not parse or has no TorporSimDB (half-way written: never read as consent withdrawn).
 pub fn read(text: &str, now: i64) -> Option<(bool, String, String, Vec<Value>)> {
     let (mut yes, mut db, mut me, mut main, mut out) = (false, false, String::new(), String::new(), vec![]);
-    for (name, v) in lua::parse_file(text).ok()? {
+    for (name, v) in lua::parse_file(text).ok()?.iter() {
         if name != "TorporSimDB" { continue }
         db = true;
         if v.get("comms").and_then(|c| c.get("consent")).and_then(|c| c.get("ratings")) != Some(&lua::Lv::Bool(true)) { continue }

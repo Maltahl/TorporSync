@@ -1,6 +1,7 @@
 //! Minimal reader for WoW SavedVariables files: `Name = <value>` assignments of tables, strings, numbers, booleans, nil.
 //! Only what the game writes; no code is ever executed.
 use anyhow::{Result, bail};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lv {
@@ -42,8 +43,38 @@ struct P<'a> {
     i: usize,
 }
 
-/// -> (global name, value) pairs in file order
-pub fn parse_file(text: &str) -> Result<Vec<(String, Lv)>> {
+/// (global name, value) pairs in file order
+pub type File = Arc<Vec<(String, Lv)>>;
+
+/// While one of these is held, a text that was parsed is not parsed again: one pass over the outboxes asks for the same SavedVariables (26 MB on the owner's computer) some
+/// thirty times, a quarter of a second each, while the game loads. The last one to go frees what was kept.
+pub struct Keep(());
+type Kept = (usize, Vec<(String, File)>);
+fn kept() -> MutexGuard<'static, Kept> {
+    static KEPT: Mutex<Kept> = Mutex::new((0, vec![]));
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub fn keep() -> Keep { kept().0 += 1; Keep(()) }
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let mut k = kept();
+        k.0 -= 1;
+        if k.0 == 0 { k.1 = vec![] }
+    }
+}
+
+pub fn parse_file(text: &str) -> Result<File> {
+    if let Some((_, f)) = kept().1.iter().find(|(t, _)| t == text) { return Ok(f.clone()) }
+    let f = Arc::new(parse(text)?);
+    let mut k = kept();
+    if k.0 > 0 && text.len() > 1 << 16 { // a small text is parsed as fast as it is compared
+        if k.1.len() == 4 { k.1.remove(0); }
+        k.1.push((text.into(), f.clone()));
+    }
+    Ok(f)
+}
+
+fn parse(text: &str) -> Result<Vec<(String, Lv)>> {
     let mut p = P { s: text.as_bytes(), i: 0 };
     let mut out = vec![];
     loop {
@@ -202,6 +233,24 @@ impl P<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pass_parses_a_file_once_and_frees_it() {
+        let big = |n: i32| format!("TorporSimDB = {{ [\"a\"] = {n}, [\"pad\"] = \"{}\" }}", "x".repeat(70_000));
+        let (a, b) = (big(1), big(2));
+        let twice = |t: &str| Arc::ptr_eq(&parse_file(t).unwrap(), &parse_file(t).unwrap());
+        assert!(!twice(&a), "outside a pass nothing is kept");
+        let one = keep();
+        {
+            let _two = keep();
+            assert!(twice(&a) && twice(&b) && twice(&a), "both accounts' files");
+        }
+        assert!(twice(&a), "still inside the first");
+        assert_eq!(parse_file(&b).unwrap()[0].1.get("a"), Some(&Lv::Num(2.0)), "never the other one's");
+        assert!(parse_file("TorporSimDB = { broken").is_err());
+        let weak = Arc::downgrade(&parse_file(&a).unwrap());
+        drop(one);
+        assert!(weak.upgrade().is_none() && !twice(&a), "freed at the end");
+    }
     #[test]
     fn parses_savedvariables() {
         let t = "TorporSimDB = {\n\t[\"chars\"] = {\n\t\t[\"A-B\"] = {\n\t\t\t[\"charJson\"] = \"{\\\"n\\\":1}\\\\x\\195\\169\",\n\t\t\t[\"lvl\"] = -5.5e1,\n\t\t},\n\t}, -- [1]\n\t[\"relay\"] = { inbox = { x = { b = 'q' } }, 7, true },\n}\nOther = nil\n";

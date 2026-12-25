@@ -1369,7 +1369,7 @@ fn half_a_letter_stops_no_upload() {
 // ... and no module reads a SavedVariables file any other way (this names our own files, the only ones read as strict UTF-8)
 #[test]
 fn savedvariables_are_read_in_one_place() {
-    let own = ["join(\"config.json\")", "join(\"state.json\")", "join(\"token\")", "join(\"journey.json\")", "join(\"runs.json\")", "join(\"trail.json\")", "join(\"torporsync.log\")", "launch_file(", "TorporSim.toc", "join(\"Sync.lua\")", "(&tp)"];
+    let own = ["join(\"config.json\")", "join(\"state.json\")", "join(\"token\")", "join(\"journey.json\")", "join(\"runs.json\")", "join(\"trail.json\")", "join(\"torporsync.log\")", "launch_file(", "TorporSim.toc", "join(\"Sync.lua\")", "(&tp)", "join(NOW)", "join(down::ADDON).join(file)", "inbox::slot_file("];
     for f in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().map(|f| f.unwrap().path()) {
         let text = fs::read_to_string(&f).unwrap();
         for l in text.split("#[cfg(test)]").next().unwrap().lines().filter(|l| l.contains("read_to_string(") && !l.contains("Read::read_to_string") && !l.contains(".read_to_string(")) {
@@ -2158,4 +2158,114 @@ fn a_no_to_personal_data_counts_while_it_is_paused() {
         String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).unwrap()).unwrap() };
     assert!(!sent(r#"{\"money\":5}"#).contains("money"), "paused: nothing personal goes up");
     assert!(sent(r#"{\"off\":1797000000}"#).contains("\"off\":1797000000"), "the No does");
+}
+
+// ---- 0.7.0: the site's auction prices in the addon, and a /reload that syncs both ways (wowsim-torpor docs/plans/2026-12-25-ah-prices-and-live-sync.md)
+
+fn lua_of(p: &std::path::Path) -> Option<torporsync::lua::Lv> {
+    torporsync::lua::parse_file(&fs::read_to_string(p).ok()?).ok()?.first().map(|(_, v)| v.clone())
+}
+
+/// `GET /api/sync/prices/now`: only what is newer than the file, only digits and base 36 into Lua source, and gone with the membership.
+#[test]
+fn the_prices_of_now_reach_the_addon() {
+    let say = Arc::new(Mutex::new((200u16, r#"{"v":1,"at":1798193838,"realm":"pvp","rid":"6946","src":"Blizzard","ats":{"Alliance":1798193836,"Neutral":1798193838},"ah":{"Alliance":{"2589":"2s,3c,c,3c,3c,2w,5","7":"1,2,3","8\"]=1":"1,1,1,1,1,1,1","9":"1,1,1,1,1,1,\"x"},"Neutral":{"6889":"1j,1o,a,1o,1o,0,0"},"Horde":{"1":"1,1,1,1,1,1,1"}}}"#.to_string())));
+    let s2 = say.clone();
+    let m = mock(move |r| if r.1.starts_with("/api/sync/prices/now") { let s = s2.lock().unwrap(); (s.0, json(&s.1)) } else { (404, vec![]) });
+    let t = tempfile::tempdir().unwrap();
+    let (d, ad) = (Dirs::under(t.path()), run::addons(t.path()));
+    let guild = ad.join(down::ADDON);
+    for f in [&guild, &d.data] { fs::create_dir_all(f).unwrap() }
+    let (api, asked) = (Api::new(&m.base, Some("t".into())), || m.log.lock().unwrap().last().unwrap().1.clone());
+    assert!(torporsync::prices::sync_now(&api, &d, &ad).unwrap() > 0);
+    assert_eq!(asked(), "/api/sync/prices/now?have=0");
+    let v = lua_of(&guild.join("PriceNow.lua")).unwrap();
+    assert_eq!((v.get("at").unwrap().num(), v.get("realm").unwrap().str(), v.get("rid").unwrap().str()), (Some(1798193838.0), Some("pvp"), Some("6946")));
+    let house = |h: &str| match v.get("ah").unwrap().get(h) { Some(torporsync::lua::Lv::Table(t)) => t.iter().map(|(k, x)| (k.num().unwrap() as i64, x.str().unwrap().to_string())).collect::<Vec<_>>(), _ => vec![] };
+    assert_eq!((house("Alliance"), house("Neutral"), house("Horde")), (vec![(2589, "2s,3c,c,3c,3c,2w,5".into())], vec![(6889, "1j,1o,a,1o,1o,0,0".into())], vec![]), "seven base-36 numbers an item, nothing else");
+    assert_eq!(v.get("ats").unwrap().get("Alliance").unwrap().num(), Some(1798193836.0));
+    // the same snapshot again: said, not sent, and the file stays; it comes back after a guild addon update wiped the folder
+    *say.lock().unwrap() = (200, r#"{"v":1,"at":1798193838,"same":true}"#.into());
+    fs::remove_file(guild.join("PriceNow.lua")).unwrap();
+    assert_eq!(torporsync::prices::sync_now(&api, &d, &ad).unwrap(), 0);
+    assert_eq!(asked(), "/api/sync/prices/now?have=1798193838");
+    assert!(lua_of(&guild.join("PriceNow.lua")).is_some());
+    // no feed (or a server without the route): what is there stays, the addon shows how old it is
+    for (code, body) in [(200, r#"{"v":1,"at":0,"ah":{}}"#), (404, ""), (503, "")] {
+        *say.lock().unwrap() = (code, body.into());
+        let _ = torporsync::prices::sync_now(&api, &d, &ad);
+        assert!(lua_of(&guild.join("PriceNow.lua")).is_some(), "{code}");
+    }
+    *say.lock().unwrap() = (403, r#"{"error":"forbidden","message":"Needs the guild"}"#.into());
+    assert!(torporsync::prices::sync_now(&api, &d, &ad).is_err());
+    assert!(!guild.join("PriceNow.lua").exists() && !d.data.join("PriceNow.lua").exists(), "not a member any more: the guild's prices go");
+}
+
+/// A /reload writes the game's file and reads ours a few seconds later. The site's news is fetched the moment that file changes, and once more when its content is on the
+/// site; both times it also goes into the slots the running game still reads.
+#[test]
+fn a_reload_syncs_both_ways() {
+    unsafe { std::env::set_var("TORPORSYNC_NO_KEYRING", "1") };
+    let n = Arc::new(Mutex::new(0)); // how many exports the site has: its news says so
+    let n2 = n.clone();
+    let m = mock(move |r| match r.1.as_str() {
+        "/api/import" => { *n2.lock().unwrap() += 1; (200, json("{}")) }
+        p if p.starts_with("/api/sync/updates") => (200, json(&format!(r#"{{"updates":[{{"payload":"0123456789abcdef.sig.have{}"}}]}}"#, n2.lock().unwrap()))),
+        p if p.starts_with("/api/sync/prices/now") => (200, json(r#"{"v":1,"at":9,"realm":"pvp","ah":{"Alliance":{"5":"1,1,1,1,1,1,1"}}}"#)),
+        "/api/guild/lfg" => (200, json(r#"{"at":1,"posts":[]}"#)),
+        "/api/guild/wants" => (200, json(r#"{"at":1,"wants":{}}"#)),
+        _ => (404, vec![]),
+    });
+    let t = tempfile::tempdir().unwrap();
+    let (d, ad) = (Dirs::under(t.path()), run::addons(t.path()));
+    fs::create_dir_all(ad.join(down::ADDON)).unwrap();
+    fs::write(ad.join(down::ADDON).join("TorporSim_Guild.toc"), "").unwrap();
+    let sv = t.path().join("WTF/Account/A/SavedVariables");
+    fs::create_dir_all(&sv).unwrap();
+    d.save(&torporsync::config::Config { api: Some(m.base.clone()), ..Default::default() }).unwrap();
+    d.token_set("tok").unwrap();
+    run::start(d.clone(), t.path().into()).unwrap();
+    let slot = |n: u8| lua_of(&ad.join(inbox::slot_name(n)).join("Inbox.lua"));
+    let news = |n: u8| match slot(n)?.get("TorporSimSync")?.get("updates")? { torporsync::lua::Lv::Table(u) => Some(u[0].1.str()?.to_string()), _ => None };
+    let until = |what: &str, ok: &dyn Fn() -> bool| { for _ in 0..200 { if ok() { return } std::thread::sleep(Duration::from_millis(100)) } panic!("{what}: {:?}", m.log.lock().unwrap().iter().map(|r| r.1.clone()).collect::<Vec<_>>()) };
+    until("the news at the start", &|| news(53).as_deref() == Some("0123456789abcdef.sig.have0"));
+    std::thread::sleep(Duration::from_millis(1200)); // the watcher is on
+    m.log.lock().unwrap().clear();
+    fs::write(sv.join("TorporSim.lua"), r#"TorporSimDB = { ["chars"] = { ["A-R"] = { ["charJson"] = "{\"name\":\"A\"}" } } }"#).unwrap();
+    until("what the upload changed on the site", &|| news(53).as_deref() == Some("0123456789abcdef.sig.have1"));
+    let log: Vec<String> = m.log.lock().unwrap().iter().map(|r| r.1.split('?').next().unwrap().to_string()).collect();
+    let at = |p: &str| log.iter().position(|x| x == p).unwrap_or(usize::MAX);
+    assert!(at("/api/sync/updates") < at("/api/import"), "the news does not wait for the upload: {log:?}");
+    assert_eq!(log.iter().filter(|x| *x == "/api/import").count(), 1, "{log:?}");
+    for n in 53..=60 {
+        let v = slot(n).unwrap();
+        assert_eq!(v.get("live").and_then(|x| x.num()), Some(1.0), "slot {n}");
+        assert!(v.get("TorporSimPriceNow").and_then(|p| p.get("ah")).is_some() && v.get("TorporSimGuildLfg").is_some() && v.get("TorporSimWants").is_some() && v.get("TorporSimRatings").is_none(), "slot {n}");
+    }
+    assert!(slot(1).is_none() && slot(52).is_none(), "John's slots stay his");
+}
+
+/// The slots are eight files of half a megabyte: written again only when something in them is new, or when the game waits for them.
+#[test]
+fn the_live_slots_are_written_when_something_is_new() {
+    let t = tempfile::tempdir().unwrap();
+    let (ad, guild) = (t.path().to_path_buf(), t.path().join(down::ADDON));
+    inbox::install(&ad).unwrap();
+    let push = |always| torporsync::live::push(&ad, always).unwrap();
+    assert!(!push(true), "no guild addon: nothing to say");
+    fs::create_dir_all(&guild).unwrap();
+    inbox::write_sync(&ad, &["o.one".into()]).unwrap();
+    assert!(push(false));
+    let (f, tm) = (ad.join("TorporSim_Inbox60/Inbox.lua"), || fs::metadata(ad.join("TorporSim_Inbox60/Inbox.lua")).unwrap().modified().unwrap());
+    let was = tm();
+    std::thread::sleep(Duration::from_millis(1100));
+    inbox::write_sync(&ad, &["o.one".into()]).unwrap(); // the same news a second later: only its time is new
+    assert!(!push(false) && tm() == was);
+    assert!(push(true) && tm() > was, "after a /reload the game wants to know that nothing changed");
+    fs::write(guild.join("Wants.lua"), "TorporSimWants = { at = 1, items = {").unwrap(); // half a file must not cost the others
+    assert!(!push(false));
+    fs::write(guild.join("Wants.lua"), "TorporSimWants = { at = 1, items = {} }\n").unwrap();
+    assert!(push(false) && lua_of(&f).unwrap().get("TorporSimWants").is_some());
+    let acked = lua_of(&f).unwrap().get("TorporSimSync").unwrap().get("acked").cloned();
+    assert_eq!(acked, Some(torporsync::lua::Lv::Table(vec![(torporsync::lua::Lv::Num(1.0), torporsync::lua::Lv::Str("o.one".into()))])));
 }
