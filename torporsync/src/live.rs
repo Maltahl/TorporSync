@@ -1,6 +1,6 @@
 //! What the site has, into the running game. The game reads the files of TorporSim_Guild at a login or /reload only, so a /reload showed what lay on this disk before it, and the
 //! answers to what it had just sent waited for the next one. The same files therefore also go into the last inbox addons, which the addon loads one after the other some seconds
-//! after the /reload and then every 45 minutes (addon/TorporSim/Live.lua): `TorporSimInboxNN = { live = 1, TorporSimSync = {..}, TorporSimGuildLfg = {..}, .. }`, each part as it
+//! after the /reload and then every hour (addon/TorporSim/Live.lua): `TorporSimInboxNN = { live = 1, TorporSimSync = {..}, TorporSimGuildLfg = {..}, .. }`, each part as it
 //! stands in its own file. Nobody tells us which slots the game has read already, so all of them carry the newest. How new they are says Sync.lua's own `ts`.
 use crate::{down, dues, fsx, inbox, lfg, lua, prices, ratings, wants};
 use anyhow::Result;

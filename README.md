@@ -21,7 +21,7 @@ Characters (an upload switch per character), Log and Updates (TorporSync itself,
 
 **When it syncs:** the game writes its file only at a `/reload` or logout. That moment TorporSync fetches what the guild site has for you (raids, sign-ups, orders, your lists, LFG,
 loot wishes, the auction prices of this hour), sends what you did in the game, and fetches once more what that changed. TorporSim takes the news in seconds after the `/reload`, so one
-`/reload` syncs both ways. In between it asks the site every ten minutes, and TorporSim looks again every 45 minutes while you play.
+`/reload` syncs both ways. In between it asks the site every ten minutes, and TorporSim looks again every hour while you play.
 
 Open it like any program (made on your computer, so Windows and macOS do not flag it):
 - Windows: press "Make a shortcut" on the Status screen (or run `torporsync ui --shortcut`); "TorporSync" is then in the Start menu.
