@@ -7,7 +7,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     fs::write(&tmp, data).map_err(|e| anyhow!("write {}: {e}", tmp.display()))?;
     let mut r = fs::rename(&tmp, path);
     // Windows does not replace a file that is being read, and the game reads all of ours at a /reload, which is also when they are written
-    for _ in 0..if cfg!(windows) { 20 } else { 0 } {
+    let tries = if cfg!(windows) { 20 } else { 0 };
+    for _ in 0..tries {
         if r.is_ok() { break }
         std::thread::sleep(std::time::Duration::from_millis(100));
         r = fs::rename(&tmp, path);
